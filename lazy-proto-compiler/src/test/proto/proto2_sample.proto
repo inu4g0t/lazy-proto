@@ -1,0 +1,18 @@
+syntax = "proto2";
+
+package lazyproto.test.p2;
+
+import "common_dep.proto";
+
+option java_package = "io.lazyproto.test.p2.official";
+option java_multiple_files = true;
+
+message Proto2Record {
+  optional int32 count = 1;
+  optional string note = 2;
+  optional bool enabled = 3;
+  repeated int32 unpacked_ids = 4;
+  repeated int32 packed_ids = 5 [packed = true];
+  optional lazyproto.test.common.SharedMeta meta = 6;
+  optional lazyproto.test.common.SharedStatus status = 7;
+}

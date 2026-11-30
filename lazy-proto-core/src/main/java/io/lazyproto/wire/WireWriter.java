@@ -37,8 +37,12 @@ public final class WireWriter {
         pos += length;
     }
 
+    public void writeByte(int b) {
+        out[pos++] = (byte) b;
+    }
+
     public void writeTag(int fieldNumber, int wireType) {
-        writeVarint32(WireFormat.makeTag(fieldNumber, wireType));
+        writeUInt32(WireFormat.makeTag(fieldNumber, wireType));
     }
 
     public void writeVarint32(int value) {
@@ -54,6 +58,17 @@ public final class WireWriter {
         }
     }
 
+    /**
+     * Writes an unsigned 32-bit varint (1..5 bytes). Used for {@code uint32}, {@code sint32} (after zigzag), and tags.
+     */
+    public void writeUInt32(int value) {
+        while ((value & ~0x7F) != 0) {
+            out[pos++] = (byte) ((value & 0x7F) | 0x80);
+            value >>>= 7;
+        }
+        out[pos++] = (byte) value;
+    }
+
     public void writeVarint64(long value) {
         while ((value & ~0x7FL) != 0L) {
             out[pos++] = (byte) (((int) value & 0x7F) | 0x80);
@@ -63,7 +78,7 @@ public final class WireWriter {
     }
 
     public void writeZigZag32(int value) {
-        writeVarint32((value << 1) ^ (value >> 31));
+        writeUInt32((value << 1) ^ (value >> 31));
     }
 
     public void writeZigZag64(long value) {
@@ -163,12 +178,40 @@ public final class WireWriter {
         target[pos] = (byte) value;
     }
 
+    public static void patchUInt32At(byte[] target, int pos, int value) {
+        while ((value & ~0x7F) != 0) {
+            target[pos++] = (byte) ((value & 0x7F) | 0x80);
+            value >>>= 7;
+        }
+        target[pos] = (byte) value;
+    }
+
+    public static void patchZigZag32At(byte[] target, int pos, int value) {
+        patchUInt32At(target, pos, (value << 1) ^ (value >> 31));
+    }
+
+    public static void patchZigZag64At(byte[] target, int pos, long value) {
+        patchVarint64At(target, pos, (value << 1) ^ (value >> 63));
+    }
+
     public static void patchFixed32At(byte[] target, int pos, int value) {
         WireReader.INT_LE.set(target, pos, value);
     }
 
     public static void patchFixed64At(byte[] target, int pos, long value) {
         WireReader.LONG_LE.set(target, pos, value);
+    }
+
+    public static void patchFloatAt(byte[] target, int pos, float value) {
+        WireReader.INT_LE.set(target, pos, Float.floatToRawIntBits(value));
+    }
+
+    public static void patchDoubleAt(byte[] target, int pos, double value) {
+        WireReader.LONG_LE.set(target, pos, Double.doubleToRawLongBits(value));
+    }
+
+    public static void patchBoolAt(byte[] target, int pos, boolean value) {
+        target[pos] = (byte) (value ? 1 : 0);
     }
 
     public static void patchBytesAt(byte[] target, int pos, byte[] src, int srcOff, int len) {
@@ -178,7 +221,20 @@ public final class WireWriter {
     // ==================== Branchless Size Calculations ====================
 
     public static int tagSize(int fieldNumber) {
-        return varint32Size(fieldNumber << 3);
+        return uint32Size(fieldNumber << 3);
+    }
+
+    public static int uint32Size(int value) {
+        int log2 = 31 - Integer.numberOfLeadingZeros(value | 1);
+        return (log2 * 9 + 73) >>> 6;
+    }
+
+    public static int zigzag32Size(int value) {
+        return uint32Size((value << 1) ^ (value >> 31));
+    }
+
+    public static int zigzag64Size(long value) {
+        return varint64Size((value << 1) ^ (value >> 63));
     }
 
     public static int varint32Size(int value) {

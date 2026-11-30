@@ -1,0 +1,430 @@
+package io.lazyproto.compiler;
+
+import com.google.protobuf.DescriptorProtos.FileDescriptorSet;
+import com.google.protobuf.compiler.PluginProtos.CodeGeneratorRequest;
+import com.google.protobuf.compiler.PluginProtos.CodeGeneratorResponse;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * End-to-end verification of {@code protoc-gen-lazyproto} C++20 target ({@code target=cpp20}):
+ * generates headers for {@code order_envelope.proto}, {@code open_benchmarks.proto},
+ * {@code kitchen_sink.proto}, {@code common_dep.proto}, and {@code proto2_sample.proto},
+ * verifies ZERO {@code google::protobuf} references, compiles with {@code g++ -std=c++20 -Wall -Wextra -Werror}
+ * AND {@code -fsanitize=address,undefined}, and runs full differential parity checks against {@code libprotobuf}.
+ */
+public class Cpp20CodegenEndToEndTest {
+
+    private static Path systemProtoc;
+    private static Path repoProtoDir;
+    private static Path testProtoDir;
+    private static Path cppIncludeDir;
+    private static boolean hasGxxAndLibProtobuf;
+
+    @BeforeAll
+    static void detectCppToolchain() {
+        repoProtoDir = Path.of(System.getProperty("lazyproto.repo.proto"));
+        testProtoDir = Path.of(System.getProperty("lazyproto.test.proto"));
+        cppIncludeDir = Path.of(System.getProperty("lazyproto.cpp.include"));
+        systemProtoc = Path.of("/usr/bin/protoc");
+        hasGxxAndLibProtobuf = Files.isExecutable(systemProtoc) && canRun("g++", "--version");
+    }
+
+    @Test
+    @DisplayName("Generated C++20 headers compile cleanly (-Wall -Wextra -Werror + ASan/UBSan) and match official libprotobuf")
+    void testCpp20CodegenEndToEndAndAsanParity(@TempDir Path tmp) throws Exception {
+        // Always test header generation & zero-protobuf-dependency invariant (works even without g++)
+        Path descFile = tmp.resolve("all.pb");
+        Path protocForDesc = Files.isExecutable(systemProtoc)
+                ? systemProtoc
+                : Path.of(System.getProperty("lazyproto.protoc"));
+        runCmd(protocForDesc.toString(),
+                "--proto_path=" + repoProtoDir,
+                "--proto_path=" + testProtoDir,
+                "--include_imports",
+                "--descriptor_set_out=" + descFile,
+                repoProtoDir.resolve("order_envelope.proto").toString(),
+                repoProtoDir.resolve("open_benchmarks.proto").toString(),
+                testProtoDir.resolve("kitchen_sink.proto").toString(),
+                testProtoDir.resolve("common_dep.proto").toString(),
+                testProtoDir.resolve("proto2_sample.proto").toString());
+
+        FileDescriptorSet fds = FileDescriptorSet.parseFrom(Files.readAllBytes(descFile));
+        CodeGeneratorRequest req = CodeGeneratorRequest.newBuilder()
+                .setParameter("target=cpp20,cpp_namespace_suffix=lazy,class_suffix=View")
+                .addAllProtoFile(fds.getFileList())
+                .addFileToGenerate("order_envelope.proto")
+                .addFileToGenerate("open_benchmarks.proto")
+                .addFileToGenerate("kitchen_sink.proto")
+                .addFileToGenerate("common_dep.proto")
+                .addFileToGenerate("proto2_sample.proto")
+                .build();
+
+        CodeGeneratorResponse resp = ProtocGenLazyProtoMain.generate(req);
+        assertFalse(resp.hasError(), "C++20 codegen error: " + resp.getError());
+        assertEquals(5, resp.getFileCount());
+
+        Path genLazyDir = tmp.resolve("gen-lazy");
+        Files.createDirectories(genLazyDir);
+        for (CodeGeneratorResponse.File f : resp.getFileList()) {
+            assertFalse(f.getContent().contains("google::protobuf"),
+                    "Generated C++20 header must have ZERO google::protobuf references: " + f.getName());
+            Path out = genLazyDir.resolve(f.getName());
+            Files.createDirectories(out.getParent());
+            Files.writeString(out, f.getContent(), StandardCharsets.UTF_8);
+        }
+
+        // Skip native g++ compilation only on environments lacking g++ / libprotobuf
+        Assumptions.assumeTrue(hasGxxAndLibProtobuf, "g++ / system libprotobuf not available");
+
+        // Generate official libprotobuf C++ sources matching system libprotobuf version
+        Path genPbDir = tmp.resolve("gen-pb");
+        Files.createDirectories(genPbDir);
+        runCmd(systemProtoc.toString(),
+                "--proto_path=" + repoProtoDir,
+                "--proto_path=" + testProtoDir,
+                "--cpp_out=" + genPbDir,
+                repoProtoDir.resolve("order_envelope.proto").toString(),
+                repoProtoDir.resolve("open_benchmarks.proto").toString(),
+                testProtoDir.resolve("kitchen_sink.proto").toString(),
+                testProtoDir.resolve("common_dep.proto").toString(),
+                testProtoDir.resolve("proto2_sample.proto").toString());
+
+        Path harness = tmp.resolve("cpp20_codegen_test.cpp");
+        Files.writeString(harness, buildCppTestHarness(), StandardCharsets.UTF_8);
+
+        List<String> pbCc = List.of(
+                genPbDir.resolve("order_envelope.pb.cc").toString(),
+                genPbDir.resolve("open_benchmarks.pb.cc").toString(),
+                genPbDir.resolve("kitchen_sink.pb.cc").toString(),
+                genPbDir.resolve("common_dep.pb.cc").toString(),
+                genPbDir.resolve("proto2_sample.pb.cc").toString()
+        );
+
+        // Compile 1: Strict -O2 -Wall -Wextra -Werror (zero warnings in generated headers!)
+        Path binOpt = tmp.resolve("test_opt");
+        List<String> optCmd = new ArrayList<>(List.of(
+                "g++", "-O2", "-std=c++20", "-Wall", "-Wextra", "-Werror",
+                "-I" + cppIncludeDir, "-I" + genLazyDir, "-I" + genPbDir,
+                harness.toString()));
+        optCmd.addAll(pbCc);
+        optCmd.addAll(List.of("-lprotobuf", "-o", binOpt.toString()));
+        runCmd(optCmd.toArray(String[]::new));
+        runCmd(binOpt.toString());
+
+        // Compile 2: ASan + UBSan (proves zero dangling string_view / arena realloc / UB issues!)
+        Path binAsan = tmp.resolve("test_asan");
+        List<String> asanCmd = new ArrayList<>(List.of(
+                "g++", "-O1", "-g", "-std=c++20", "-Wall", "-Wextra",
+                "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                "-I" + cppIncludeDir, "-I" + genLazyDir, "-I" + genPbDir,
+                harness.toString()));
+        asanCmd.addAll(pbCc);
+        asanCmd.addAll(List.of("-lprotobuf", "-o", binAsan.toString()));
+        runCmd(asanCmd.toArray(String[]::new));
+        runCmd(binAsan.toString());
+    }
+
+    private static String buildCppTestHarness() {
+        return """
+                #include "order_envelope.lazy.hpp"
+                #include "open_benchmarks.lazy.hpp"
+                #include "kitchen_sink.lazy.hpp"
+                #include "proto2_sample.lazy.hpp"
+
+                #include "order_envelope.pb.h"
+                #include "open_benchmarks.pb.h"
+                #include "kitchen_sink.pb.h"
+                #include "proto2_sample.pb.h"
+
+                #include <cmath>
+                #include <cstdint>
+                #include <iostream>
+                #include <limits>
+                #include <stdexcept>
+                #include <string>
+
+                #define CHECK(cond) do { if (!(cond)) { std::cerr << "CHECK FAILED at line " << __LINE__ << ": " #cond << "\\n"; return 1; } } while (0)
+
+                int main() {
+                    // 1. OrderEnvelopeView: FP0, FP1 across root+user+item[1], FP2 + temp std::string arena safety + split sub
+                    {
+                        lazyproto::bench::OrderEnvelope off;
+                        off.set_order_id(10001);
+                        off.set_buyer_name("bob");
+                        off.set_status(-42);
+                        off.set_updated_at_fixed64(0x1122334455667788ULL);
+                        off.mutable_user()->set_user_id(77);
+                        off.mutable_user()->set_city("Tokyo");
+                        off.mutable_user()->set_vip_level(5);
+                        off.mutable_user()->set_score(99.5);
+                        auto* i0 = off.add_items();
+                        i0->set_item_id(1); i0->set_sku("SKU-01"); i0->set_quantity(3);
+                        auto* i1 = off.add_items();
+                        i1->set_item_id(2); i1->set_sku("SKU-02"); i1->set_quantity(-7);
+                        off.set_auth_token("secret");
+                        off.set_total_cents(8888);
+                        off.GetReflection()->MutableUnknownFields(&off)->AddVarint(50, 12345);
+                        std::string wire = off.SerializeAsString();
+
+                        lazyproto::bench::lazy::OrderEnvelopeView env;
+                        env.wrap(wire);
+                        CHECK(!env.is_scanned());
+                        CHECK(env.order_id() == 10001);
+                        CHECK(env.is_clean());
+                        CHECK(env.to_string() == wire);
+
+                        // FP1: same-size mutations using temporary std::string (tests ScratchArena safety under ASan!)
+                        env.set_updated_at_fixed64(0xAABBCCDDEEFF0011ULL);
+                        env.set_status(-99);
+                        {
+                            std::string tmp_city = "Paris";
+                            env.user().set_city(tmp_city);
+                            std::string tmp_sku = "SKU-99";
+                            env.items(1).set_sku(tmp_sku);
+                        }
+                        CHECK(env.is_same_size_dirty_only());
+                        std::string fp1 = env.to_string();
+                        CHECK(fp1.size() == wire.size());
+                        lazyproto::bench::OrderEnvelope dec1;
+                        CHECK(dec1.ParseFromString(fp1));
+                        CHECK(dec1.updated_at_fixed64() == 0xAABBCCDDEEFF0011ULL);
+                        CHECK(dec1.status() == -99);
+                        CHECK(dec1.user().city() == "Paris");
+                        CHECK(dec1.items(1).sku() == "SKU-99");
+                        CHECK(dec1.GetReflection()->GetUnknownFields(dec1).field_count() == 1);
+
+                        // FP2 + force arena reallocation with many temporary strings
+                        env.clear_auth_token();
+                        for (int k = 0; k < 20; ++k) {
+                            std::string dyn = "dynamic-buyer-name-padding-" + std::to_string(k);
+                            env.set_buyer_name(dyn);
+                        }
+                        auto& added = env.add_items();
+                        added.set_item_id(3).set_sku("SKU-03");
+                        lazyproto::bench::OrderEnvelope dec2;
+                        CHECK(dec2.ParseFromString(env.to_string()));
+                        CHECK(dec2.auth_token().empty());
+                        CHECK(dec2.buyer_name() == "dynamic-buyer-name-padding-19");
+                        CHECK(dec2.items_size() == 3);
+                        CHECK(dec2.items(2).sku() == "SKU-03");
+                    }
+
+                    // 2. OpenTelemetry 4-level deep nested PII redaction
+                    {
+                        lazyproto::bench::open::OtelExportTraceRequest otel_off;
+                        auto* rs = otel_off.add_resource_spans();
+                        auto* ra = rs->mutable_resource()->add_attributes();
+                        ra->set_key("service.name"); ra->set_value("checkout");
+                        auto* sp = rs->add_scope_spans()->add_spans();
+                        sp->set_name("POST /pay");
+                        auto* sa = sp->add_attributes();
+                        sa->set_key("user.email"); sa->set_value("alice@example.com");
+                        std::string wire = otel_off.SerializeAsString();
+
+                        lazyproto::bench::open::lazy::OtelExportTraceRequestView otel;
+                        otel.wrap(wire);
+                        CHECK(otel.resource_spans(0).scope_spans(0).spans(0).attributes(0).key() == "user.email");
+                        otel.resource_spans(0).scope_spans(0).spans(0).attributes(0).set_value("[REDACTED]");
+                        auto& extra = otel.resource_spans(0).resource().add_attributes();
+                        extra.set_key("env").set_value("prod");
+
+                        lazyproto::bench::open::OtelExportTraceRequest dec;
+                        CHECK(dec.ParseFromString(otel.to_string()));
+                        CHECK(dec.resource_spans(0).scope_spans(0).spans(0).attributes(0).value() == "[REDACTED]");
+                        CHECK(dec.resource_spans(0).resource().attributes_size() == 2);
+                        CHECK(dec.resource_spans(0).resource().attributes(1).value() == "prod");
+                    }
+
+                    // 3. KitchenSink: all 15 scalars, optional zeros, oneof, packed/unpacked, maps, cycles, >64 fields, high tags, keywords, eager leaf
+                    {
+                        lazyproto::test::kitchensink::lazy::KitchenSinkView ks;
+                        ks.init_scratch();
+                        ks.set_v_int32(std::numeric_limits<int32_t>::min());
+                        ks.set_v_int64(std::numeric_limits<int64_t>::min());
+                        ks.set_v_uint32(0xFFFFFFFFU);
+                        ks.set_v_uint64(0xFFFFFFFFFFFFFFFFULL);
+                        ks.set_v_sint32(std::numeric_limits<int32_t>::min());
+                        ks.set_v_sint64(std::numeric_limits<int64_t>::min());
+                        ks.set_v_fixed32(0xDEADBEEFU);
+                        ks.set_v_fixed64(0x0123456789ABCDEFULL);
+                        ks.set_v_sfixed32(-123456);
+                        ks.set_v_sfixed64(-9876543210LL);
+                        ks.set_v_bool(true);
+                        ks.set_v_float(-3.25f);
+                        ks.set_v_double(std::numeric_limits<double>::infinity());
+                        ks.set_v_string("Hello UTF8");
+                        ks.set_v_bytes(std::string_view("\\x00\\x01\\xff", 3));
+                        ks.set_v_top_enum_value(999);
+                        ks.set_v_nested_enum(lazyproto::test::kitchensink::lazy::KitchenSinkView::NestedMode::MODE_SAFE);
+
+                        ks.set_opt_int32(0);
+                        ks.set_opt_string("");
+                        ks.set_opt_bool(false);
+                        ks.set_opt_bytes("");
+
+                        ks.set_high_tag_field(7777777LL);
+                        ks.set_max_tag_field("max-tag");
+
+                        ks.add_rep_int32_packed(-1).add_rep_int32_packed(0).add_rep_int32_packed(123456);
+                        ks.add_rep_int32_unpacked(-5).add_rep_int32_unpacked(42);
+                        ks.add_rep_sint64(std::numeric_limits<int64_t>::min()).add_rep_sint64(999LL);
+                        ks.add_rep_fixed64(555ULL);
+                        ks.add_rep_float(1.5f);
+                        ks.add_rep_double(-2.75);
+                        ks.add_rep_bool(true).add_rep_bool(false);
+                        ks.add_rep_enum_value(1).add_rep_enum_value(3);
+                        ks.add_rep_string("alpha").add_rep_string("beta");
+                        ks.add_rep_bytes("rawbytes");
+
+                        ks.put_map_str_int64("k1", 100LL);
+                        ks.put_map_str_int64("k2", -200LL);
+                        ks.put_map_str_int64("k1", 300LL);
+                        ks.put_map_int32_str(7, "seven");
+                        ks.put_map_str_msg("m1").set_code(404).set_label("not-found");
+
+                        ks.mutable_empty_msg();
+                        ks.tree().set_id(1).left().set_id(2).right().set_id(3).set_name("deep");
+
+                        std::string wire = ks.to_string();
+                        lazyproto::test::kitchensink::KitchenSink off;
+                        CHECK(off.ParseFromString(wire));
+                        CHECK(off.v_int32() == std::numeric_limits<int32_t>::min());
+                        CHECK(off.v_int64() == std::numeric_limits<int64_t>::min());
+                        CHECK(off.v_uint32() == 0xFFFFFFFFU);
+                        CHECK(off.v_uint64() == 0xFFFFFFFFFFFFFFFFULL);
+                        CHECK(off.v_sint32() == std::numeric_limits<int32_t>::min());
+                        CHECK(off.v_sint64() == std::numeric_limits<int64_t>::min());
+                        CHECK(off.v_fixed32() == 0xDEADBEEFU);
+                        CHECK(off.v_fixed64() == 0x0123456789ABCDEFULL);
+                        CHECK(off.v_sfixed32() == -123456);
+                        CHECK(off.v_sfixed64() == -9876543210LL);
+                        CHECK(off.v_bool() == true);
+                        CHECK(off.v_float() == -3.25f);
+                        CHECK(std::isinf(off.v_double()));
+                        CHECK(off.v_string() == "Hello UTF8");
+                        CHECK(off.v_bytes().size() == 3);
+                        CHECK(off.v_top_enum() == 999);
+                        CHECK(off.has_opt_int32() && off.opt_int32() == 0);
+                        CHECK(off.has_opt_string() && off.opt_string().empty());
+                        CHECK(off.has_opt_bool() && !off.opt_bool());
+                        CHECK(off.has_opt_bytes() && off.opt_bytes().empty());
+                        CHECK(off.high_tag_field() == 7777777LL);
+                        CHECK(off.max_tag_field() == "max-tag");
+                        CHECK(off.rep_int32_packed_size() == 3 && off.rep_int32_packed(0) == -1);
+                        CHECK(off.rep_int32_unpacked_size() == 2 && off.rep_int32_unpacked(1) == 42);
+                        CHECK(off.map_str_int64().at("k1") == 300LL);
+                        CHECK(off.map_str_int64().at("k2") == -200LL);
+                        CHECK(off.map_int32_str().at(7) == "seven");
+                        CHECK(off.map_str_msg().at("m1").code() == 404);
+                        CHECK(off.has_empty_msg());
+                        CHECK(off.tree().left().right().name() == "deep");
+
+                        // Round-trip + oneof + repeated string FP1
+                        ks.wrap(wire);
+                        CHECK(ks.v_sint32() == std::numeric_limits<int32_t>::min());
+                        CHECK(ks.map_str_int64_count() == 2U);
+                        CHECK(ks.get_map_str_int64("k1") == 300LL);
+                        ks.set_rep_string(1, "BETS");
+                        CHECK(ks.is_same_size_dirty_only());
+                        ks.set_choice_int(0);
+                        CHECK(ks.choice_case() == lazyproto::test::kitchensink::lazy::KitchenSinkView::ChoiceCase::CHOICE_INT);
+                        ks.set_choice_str("win");
+                        CHECK(!ks.has_choice_int());
+                        CHECK(ks.choice_case() == lazyproto::test::kitchensink::lazy::KitchenSinkView::ChoiceCase::CHOICE_STR);
+                        ks.mutable_choice_msg().set_code(88);
+                        CHECK(ks.choice_case() == lazyproto::test::kitchensink::lazy::KitchenSinkView::ChoiceCase::CHOICE_MSG);
+                        lazyproto::test::kitchensink::KitchenSink off2;
+                        CHECK(off2.ParseFromString(ks.to_string()));
+                        CHECK(off2.choice_msg().code() == 88);
+                        CHECK(off2.rep_string(1) == "BETS");
+
+                        // >64 fields WideMessageView (FP1 + FP2)
+                        lazyproto::test::kitchensink::WideMessage woff;
+                        woff.set_f01(1); woff.set_f65(65); woff.set_f66("wide"); woff.set_f67(0x123456789ABCDEF0ULL);
+                        woff.mutable_f70()->set_code(70);
+                        std::string wwire = woff.SerializeAsString();
+                        lazyproto::test::kitchensink::lazy::WideMessageView wide;
+                        wide.wrap(wwire);
+                        CHECK(wide.f65() == 65);
+                        wide.set_f67(0xFEDCBA9876543210ULL);
+                        CHECK(wide.is_same_size_dirty_only());
+                        lazyproto::test::kitchensink::WideMessage wdec;
+                        CHECK(wdec.ParseFromString(wide.to_string()));
+                        CHECK(wdec.f67() == 0xFEDCBA9876543210ULL);
+
+                        // KeywordFieldsView + LeafDetailView eager decode
+                        lazyproto::test::kitchensink::KeywordFields kwoff;
+                        kwoff.set_class_("CppClass"); kwoff.set_default_(12); kwoff.set_return_(true);
+                        std::string kwwire = kwoff.SerializeAsString();
+                        lazyproto::test::kitchensink::lazy::KeywordFieldsView kw;
+                        kw.wrap(kwwire);
+                        CHECK(kw.class_() == "CppClass");
+                        CHECK(kw.default_() == 12);
+                        CHECK(kw.return_() == true);
+
+                        lazyproto::test::kitchensink::LeafDetail loff;
+                        loff.set_code(-9); loff.set_label("eager"); loff.set_weight(2.5); loff.set_active(true);
+                        std::string lwire = loff.SerializeAsString();
+                        lazyproto::test::kitchensink::lazy::LeafDetailView leaf;
+                        leaf.decode_all_eager(reinterpret_cast<const uint8_t*>(lwire.data()), 0, static_cast<uint32_t>(lwire.size()));
+                        CHECK(leaf.code() == -9 && leaf.label() == "eager" && leaf.weight() == 2.5 && leaf.active());
+                    }
+
+                    // 4. Proto2 + cross-file import (common_dep.lazy.hpp)
+                    {
+                        lazyproto::test::p2::lazy::Proto2RecordView rec;
+                        rec.init_scratch();
+                        rec.set_count(0).set_note("").set_enabled(false);
+                        rec.add_unpacked_ids(10).add_unpacked_ids(20);
+                        rec.add_packed_ids(30).add_packed_ids(40);
+                        rec.meta().set_region("us-east").set_version(9);
+                        rec.set_status(lazyproto::test::common::lazy::SharedStatusView::SHARED_OK);
+
+                        std::string wire = rec.to_string();
+                        lazyproto::test::p2::Proto2Record off;
+                        CHECK(off.ParseFromString(wire));
+                        CHECK(off.has_count() && off.count() == 0);
+                        CHECK(off.has_note() && off.note().empty());
+                        CHECK(off.has_enabled() && !off.enabled());
+                        CHECK(off.unpacked_ids_size() == 2 && off.packed_ids_size() == 2);
+                        CHECK(off.meta().region() == "us-east" && off.meta().version() == 9);
+                        CHECK(off.status() == lazyproto::test::common::SHARED_OK);
+                    }
+
+                    std::cout << "[C++20 Codegen Test] ALL CHECKS PASSED!\\n";
+                    return 0;
+                }
+                """;
+    }
+
+    private static boolean canRun(String... cmd) {
+        try {
+            Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+            return p.waitFor() == 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static void runCmd(String... args) throws Exception {
+        Process p = new ProcessBuilder(Arrays.asList(args)).redirectErrorStream(true).start();
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        p.getInputStream().transferTo(bos);
+        int rc = p.waitFor();
+        assertEquals(0, rc, "Command failed (" + String.join(" ", args) + "):\n" + bos.toString(StandardCharsets.UTF_8));
+    }
+}

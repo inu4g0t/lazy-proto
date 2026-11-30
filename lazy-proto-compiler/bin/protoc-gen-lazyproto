@@ -1,0 +1,34 @@
+#!/usr/bin/env sh
+# Standard protoc plugin launcher for protoc-gen-lazyproto.
+# Usage:
+#   mvn -q package -pl lazy-proto-compiler -DskipTests
+#   protoc --plugin=protoc-gen-lazyproto=lazy-proto-compiler/bin/protoc-gen-lazyproto \
+#          --proto_path=proto \
+#          --lazyproto_out=target=java_core,class_prefix=Raw,java_package_suffix=.lazy:out \
+#          proto/order_envelope.proto
+set -eu
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+MODULE_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+CLASSES_DIR="$MODULE_DIR/target/classes"
+JAR_FILE="$MODULE_DIR/target/lazy-proto-compiler-0.1.0-SNAPSHOT.jar"
+
+if [ -f "$JAR_FILE" ]; then
+    CP="$JAR_FILE"
+elif [ -d "$CLASSES_DIR" ]; then
+    CP="$CLASSES_DIR"
+else
+    echo "protoc-gen-lazyproto: build lazy-proto-compiler first (mvn compile -pl lazy-proto-compiler)" >&2
+    exit 1
+fi
+
+PB_JAR="${LAZYPROTO_PROTOBUF_JAR:-}"
+if [ -z "$PB_JAR" ]; then
+    PB_JAR="$(find "${HOME}/.m2/repository/com/google/protobuf/protobuf-java" -name 'protobuf-java-*.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' 2>/dev/null | sort -V | tail -n 1 || true)"
+fi
+if [ -z "$PB_JAR" ]; then
+    echo "protoc-gen-lazyproto: protobuf-java jar not found (set LAZYPROTO_PROTOBUF_JAR)" >&2
+    exit 1
+fi
+
+exec java -cp "$CP:$PB_JAR" io.lazyproto.compiler.ProtocGenLazyProtoMain "$@"

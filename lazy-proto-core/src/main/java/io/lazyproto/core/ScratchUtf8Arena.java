@@ -30,6 +30,14 @@ public final class ScratchUtf8Arena {
      * Encodes {@code s} into the arena and returns {@code ((long) offset << 32) | (len & 0xFFFFFFFFL)}.
      */
     public long storeString(String s) {
+        return storeCharSequence(s);
+    }
+
+    /**
+     * Encodes any {@link CharSequence} (including {@link io.lazyproto.wire.Utf8Slice} or {@link StringBuilder})
+     * into the arena with a zero-allocation ASCII fast path.
+     */
+    public long storeCharSequence(CharSequence s) {
         int strLen = s.length();
         if (strLen == 0) {
             return 0L;
@@ -41,7 +49,7 @@ public final class ScratchUtf8Arena {
             if (c < 0x80) {
                 buf[start + i] = (byte) c;
             } else {
-                byte[] utf8 = s.getBytes(StandardCharsets.UTF_8);
+                byte[] utf8 = s.toString().getBytes(StandardCharsets.UTF_8);
                 return storeBytes(utf8, 0, utf8.length);
             }
         }

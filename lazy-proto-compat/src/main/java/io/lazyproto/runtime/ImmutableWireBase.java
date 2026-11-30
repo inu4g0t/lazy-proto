@@ -149,6 +149,10 @@ public abstract class ImmutableWireBase {
         this.frozen = true;
     }
 
+    public final void wrapMultiSegments(ImmutableWireBase parent, int[] segTapeIndices, int segCount) {
+        wrapMultiSegments(parent.buf, parent.tape, segTapeIndices, segCount);
+    }
+
     public final void wrapMultiSegments(byte[] buffer, long[] parentTape, int[] segTapeIndices, int segCount) {
         if (frozen) {
             throw new IllegalStateException("Cannot re-wrap a frozen ImmutableWireBase");

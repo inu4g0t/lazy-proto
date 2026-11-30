@@ -14,6 +14,7 @@
     <modules>
         <module>lazy-proto-core</module>
         <module>lazy-proto-compat</module>
+        <module>lazy-proto-compiler</module>
         <module>lazy-proto-benchmarks</module>
     </modules>
 
@@ -111,6 +112,11 @@
             <dependency>
                 <groupId>io.lazyproto</groupId>
                 <artifactId>lazy-proto-compat</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.lazyproto</groupId>
+                <artifactId>lazy-proto-compiler</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>

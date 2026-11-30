@@ -1,0 +1,165 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>io.lazyproto</groupId>
+        <artifactId>lazy-proto-parent</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>lazy-proto-compiler</artifactId>
+    <packaging>jar</packaging>
+    <name>lazy-proto-compiler</name>
+    <description>protoc-gen-lazyproto code generator (shared IR + configurable multi-target emitters)</description>
+
+    <dependencies>
+        <!-- Only the compiler itself uses protobuf-java to parse CodeGeneratorRequest from protoc;
+             generated lazy-proto-core Java & C++20 sources have ZERO protobuf dependencies. -->
+        <dependency>
+            <groupId>com.google.protobuf</groupId>
+            <artifactId>protobuf-java</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.lazyproto</groupId>
+            <artifactId>lazy-proto-core</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.lazyproto</groupId>
+            <artifactId>lazy-proto-compat</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <!-- Fetch platform-matched protoc 3.25.5 for end-to-end plugin & differential parity tests -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <version>3.6.1</version>
+                <executions>
+                    <execution>
+                        <id>copy-protoc</id>
+                        <phase>generate-test-sources</phase>
+                        <goals>
+                            <goal>copy</goal>
+                        </goals>
+                        <configuration>
+                            <artifactItems>
+                                <artifactItem>
+                                    <groupId>com.google.protobuf</groupId>
+                                    <artifactId>protoc</artifactId>
+                                    <version>${protobuf.version}</version>
+                                    <classifier>${protoc.classifier}</classifier>
+                                    <type>exe</type>
+                                    <outputDirectory>${project.build.directory}/protoc</outputDirectory>
+                                    <destFileName>${protoc.filename}</destFileName>
+                                </artifactItem>
+                            </artifactItems>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>exec-maven-plugin</artifactId>
+                <version>3.2.0</version>
+                <executions>
+                    <execution>
+                        <id>prepare-proto-out-dir</id>
+                        <phase>generate-test-sources</phase>
+                        <goals>
+                            <goal>exec</goal>
+                        </goals>
+                        <configuration>
+                            <executable>${protoc.mkdir.cmd}</executable>
+                            <arguments>
+                                <argument>${protoc.mkdir.arg1}</argument>
+                                <argument>${protoc.mkdir.arg2}</argument>
+                            </arguments>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>chmod-protoc</id>
+                        <phase>generate-test-sources</phase>
+                        <goals>
+                            <goal>exec</goal>
+                        </goals>
+                        <configuration>
+                            <skip>${protoc.skip.chmod}</skip>
+                            <executable>chmod</executable>
+                            <arguments>
+                                <argument>+x</argument>
+                                <argument>${project.build.directory}/protoc/${protoc.filename}</argument>
+                            </arguments>
+                        </configuration>
+                    </execution>
+                    <!-- Generate official protobuf-java classes for test schemas (differential oracle) -->
+                    <execution>
+                        <id>generate-official-test-protos</id>
+                        <phase>generate-test-sources</phase>
+                        <goals>
+                            <goal>exec</goal>
+                        </goals>
+                        <configuration>
+                            <executable>${project.build.directory}/protoc/${protoc.filename}</executable>
+                            <arguments>
+                                <argument>--proto_path=${project.basedir}/../proto</argument>
+                                <argument>--proto_path=${project.basedir}/src/test/proto</argument>
+                                <argument>--java_out=${project.build.directory}/generated-test-sources/protobuf/java</argument>
+                                <argument>${project.basedir}/../proto/order_envelope.proto</argument>
+                                <argument>${project.basedir}/../proto/open_benchmarks.proto</argument>
+                                <argument>${project.basedir}/src/test/proto/kitchen_sink.proto</argument>
+                                <argument>${project.basedir}/src/test/proto/common_dep.proto</argument>
+                                <argument>${project.basedir}/src/test/proto/proto2_sample.proto</argument>
+                            </arguments>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>build-helper-maven-plugin</artifactId>
+                <version>3.5.0</version>
+                <executions>
+                    <execution>
+                        <id>add-generated-proto-test-source</id>
+                        <phase>generate-test-sources</phase>
+                        <goals>
+                            <goal>add-test-source</goal>
+                        </goals>
+                        <configuration>
+                            <sources>
+                                <source>${project.build.directory}/generated-test-sources/protobuf/java</source>
+                            </sources>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <systemPropertyVariables>
+                        <lazyproto.protoc>${project.build.directory}/protoc/${protoc.filename}</lazyproto.protoc>
+                        <lazyproto.repo.proto>${project.basedir}/../proto</lazyproto.repo.proto>
+                        <lazyproto.test.proto>${project.basedir}/src/test/proto</lazyproto.test.proto>
+                        <lazyproto.cpp.include>${project.basedir}/../cpp/include</lazyproto.cpp.include>
+                    </systemPropertyVariables>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>

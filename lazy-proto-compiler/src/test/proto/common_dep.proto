@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package lazyproto.test.common;
+
+option java_package = "io.lazyproto.test.common.official";
+option java_multiple_files = true;
+
+enum SharedStatus {
+  SHARED_UNKNOWN = 0;
+  SHARED_OK = 1;
+  SHARED_ERR = 2;
+}
+
+message SharedMeta {
+  string region = 1;
+  int64 version = 2;
+  SharedStatus status = 3;
+}

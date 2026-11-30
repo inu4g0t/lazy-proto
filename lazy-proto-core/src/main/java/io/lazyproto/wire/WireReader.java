@@ -162,7 +162,11 @@ public final class WireReader {
     }
 
     public static boolean readBoolAt(byte[] buf, int pos) {
-        return buf[pos] != 0;
+        byte b = buf[pos];
+        if (b >= 0) {
+            return b != 0;
+        }
+        return readVarint64At(buf, pos) != 0L;
     }
 
     @SuppressWarnings("deprecation")

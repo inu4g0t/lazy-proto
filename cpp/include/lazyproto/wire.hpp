@@ -48,6 +48,30 @@ inline uint32_t varint64_size(uint64_t value) noexcept {
     return static_cast<uint32_t>((log2 * 9 + 73) >> 6);
 }
 
+inline constexpr uint32_t zigzag32_encode(int32_t v) noexcept {
+    return (static_cast<uint32_t>(v) << 1) ^ static_cast<uint32_t>(v >> 31);
+}
+
+inline constexpr int32_t zigzag32_decode(uint32_t n) noexcept {
+    return static_cast<int32_t>((n >> 1) ^ (~(n & 1U) + 1U));
+}
+
+inline constexpr uint64_t zigzag64_encode(int64_t v) noexcept {
+    return (static_cast<uint64_t>(v) << 1) ^ static_cast<uint64_t>(v >> 63);
+}
+
+inline constexpr int64_t zigzag64_decode(uint64_t n) noexcept {
+    return static_cast<int64_t>((n >> 1) ^ (~(n & 1ULL) + 1ULL));
+}
+
+inline uint32_t zigzag32_size(int32_t value) noexcept {
+    return varint32_size(zigzag32_encode(value));
+}
+
+inline uint32_t zigzag64_size(int64_t value) noexcept {
+    return varint64_size(zigzag64_encode(value));
+}
+
 inline uint32_t tag_size(uint32_t field_number) noexcept {
     return varint32_size(field_number << 3);
 }
@@ -169,6 +193,27 @@ inline double read_double_at(const uint8_t* buf, uint32_t pos) noexcept {
     return v;
 }
 
+inline float read_float_at(const uint8_t* buf, uint32_t pos) noexcept {
+    float v;
+    std::memcpy(&v, buf + pos, 4);
+    return v;
+}
+
+inline int32_t read_zigzag32_at(const uint8_t* buf, uint32_t pos) noexcept {
+    return zigzag32_decode(read_varint32_at(buf, pos));
+}
+
+inline int64_t read_zigzag64_at(const uint8_t* buf, uint32_t pos) noexcept {
+    return zigzag64_decode(read_varint64_at(buf, pos));
+}
+
+inline bool read_bool_at(const uint8_t* buf, uint32_t pos) noexcept {
+    if (static_cast<int8_t>(buf[pos]) >= 0) [[likely]] {
+        return buf[pos] != 0;
+    }
+    return read_varint64_at(buf, pos) != 0ULL;
+}
+
 // ============================================================================
 // 2. WireWriter & Reusable ScratchArena
 // ============================================================================
@@ -233,6 +278,23 @@ struct WireWriter {
         ptr += 8;
     }
 
+    void write_float(float v) noexcept {
+        std::memcpy(ptr, &v, 4);
+        ptr += 4;
+    }
+
+    void write_zigzag32(int32_t v) noexcept {
+        write_varint32(zigzag32_encode(v));
+    }
+
+    void write_zigzag64(int64_t v) noexcept {
+        write_varint64(zigzag64_encode(v));
+    }
+
+    void write_bool(bool v) noexcept {
+        *ptr++ = v ? 1U : 0U;
+    }
+
     void write_string(uint8_t one_byte_tag, std::string_view sv) noexcept {
         *ptr++ = one_byte_tag;
         write_varint32(static_cast<uint32_t>(sv.size()));
@@ -285,6 +347,22 @@ struct WireWriter {
 
     static void patch_double_at(uint8_t* target, double v) noexcept {
         std::memcpy(target, &v, 8);
+    }
+
+    static void patch_float_at(uint8_t* target, float v) noexcept {
+        std::memcpy(target, &v, 4);
+    }
+
+    static void patch_zigzag32_at(uint8_t* target, int32_t v) noexcept {
+        patch_varint32_at(target, zigzag32_encode(v));
+    }
+
+    static void patch_zigzag64_at(uint8_t* target, int64_t v) noexcept {
+        patch_varint64_at(target, zigzag64_encode(v));
+    }
+
+    static void patch_bool_at(uint8_t* target, bool v) noexcept {
+        *target = v ? 1U : 0U;
     }
 };
 

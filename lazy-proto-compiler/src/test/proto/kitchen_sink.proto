@@ -1,0 +1,119 @@
+syntax = "proto3";
+
+package lazyproto.test.kitchensink;
+
+option java_package = "io.lazyproto.test.kitchensink.official";
+option java_outer_classname = "KitchenSinkProto";
+option java_multiple_files = true;
+
+enum TopColor {
+  COLOR_UNSPECIFIED = 0;
+  COLOR_RED = 1;
+  COLOR_GREEN = 2;
+  COLOR_BLUE = 3;
+}
+
+message EmptyMsg {}
+
+message LeafDetail {
+  int32 code = 1;
+  string label = 2;
+  double weight = 3;
+  bool active = 4;
+}
+
+message TreeNode {
+  int32 id = 1;
+  string name = 2;
+  TreeNode left = 3;
+  TreeNode right = 4;
+}
+
+message KeywordFields {
+  string class = 1;
+  int32 default = 2;
+  bool return = 3;
+}
+
+message WideMessage {
+  int32 f01 = 1;   int32 f02 = 2;   int32 f03 = 3;   int32 f04 = 4;   int32 f05 = 5;
+  int32 f06 = 6;   int32 f07 = 7;   int32 f08 = 8;   int32 f09 = 9;   int32 f10 = 10;
+  int32 f11 = 11;  int32 f12 = 12;  int32 f13 = 13;  int32 f14 = 14;  int32 f15 = 15;
+  int32 f16 = 16;  int32 f17 = 17;  int32 f18 = 18;  int32 f19 = 19;  int32 f20 = 20;
+  int32 f21 = 21;  int32 f22 = 22;  int32 f23 = 23;  int32 f24 = 24;  int32 f25 = 25;
+  int32 f26 = 26;  int32 f27 = 27;  int32 f28 = 28;  int32 f29 = 29;  int32 f30 = 30;
+  int32 f31 = 31;  int32 f32 = 32;  int32 f33 = 33;  int32 f34 = 34;  int32 f35 = 35;
+  int32 f36 = 36;  int32 f37 = 37;  int32 f38 = 38;  int32 f39 = 39;  int32 f40 = 40;
+  int32 f41 = 41;  int32 f42 = 42;  int32 f43 = 43;  int32 f44 = 44;  int32 f45 = 45;
+  int32 f46 = 46;  int32 f47 = 47;  int32 f48 = 48;  int32 f49 = 49;  int32 f50 = 50;
+  int32 f51 = 51;  int32 f52 = 52;  int32 f53 = 53;  int32 f54 = 54;  int32 f55 = 55;
+  int32 f56 = 56;  int32 f57 = 57;  int32 f58 = 58;  int32 f59 = 59;  int32 f60 = 60;
+  int32 f61 = 61;  int32 f62 = 62;  int32 f63 = 63;  int32 f64 = 64;  int32 f65 = 65;
+  string f66 = 66; fixed64 f67 = 67; double f68 = 68; bool f69 = 69;  LeafDetail f70 = 70;
+}
+
+message KitchenSink {
+  enum NestedMode {
+    MODE_NONE = 0;
+    MODE_FAST = 1;
+    MODE_SAFE = 2;
+  }
+
+  // All 15 scalar types + enum
+  int32 v_int32 = 1;
+  int64 v_int64 = 2;
+  uint32 v_uint32 = 3;
+  uint64 v_uint64 = 4;
+  sint32 v_sint32 = 5;
+  sint64 v_sint64 = 6;
+  fixed32 v_fixed32 = 7;
+  fixed64 v_fixed64 = 8;
+  sfixed32 v_sfixed32 = 9;
+  sfixed64 v_sfixed64 = 10;
+  bool v_bool = 11;
+  float v_float = 12;
+  double v_double = 13;
+  string v_string = 14;
+  bytes v_bytes = 15;
+  TopColor v_top_enum = 16;
+  NestedMode v_nested_enum = 17;
+
+  // Proto3 optional (explicit presence)
+  optional int32 opt_int32 = 20;
+  optional string opt_string = 21;
+  optional bool opt_bool = 22;
+  optional bytes opt_bytes = 23;
+
+  // Oneof with mixed scalar, string, enum, and message
+  oneof choice {
+    int32 choice_int = 30;
+    string choice_str = 31;
+    LeafDetail choice_msg = 32;
+    TopColor choice_enum = 33;
+  }
+
+  // Repeated packed & unpacked primitives, strings, bytes, messages
+  repeated int32 rep_int32_packed = 40;
+  repeated int32 rep_int32_unpacked = 41 [packed = false];
+  repeated sint64 rep_sint64 = 42;
+  repeated fixed64 rep_fixed64 = 43;
+  repeated float rep_float = 44;
+  repeated double rep_double = 45;
+  repeated bool rep_bool = 46;
+  repeated TopColor rep_enum = 47;
+  repeated string rep_string = 48;
+  repeated bytes rep_bytes = 49;
+  repeated LeafDetail rep_msg = 50;
+
+  // Maps (scalar values & message values)
+  map<string, int64> map_str_int64 = 60;
+  map<int32, string> map_int32_str = 61;
+  map<string, LeafDetail> map_str_msg = 62;
+
+  // Nested, empty, cyclic, and high field numbers
+  LeafDetail detail = 70;
+  EmptyMsg empty_msg = 71;
+  TreeNode tree = 72;
+  int64 high_tag_field = 10000;
+  string max_tag_field = 536870911;
+}
