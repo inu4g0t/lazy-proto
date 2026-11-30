@@ -8,18 +8,25 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
 import com.google.protobuf.MessageLite;
 import com.google.protobuf.UnknownFieldSet;
+import com.google.protobuf.UnsafeByteOperations;
 import io.lazyproto.wire.WireWriter;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
 /**
+ * <b>[Mode 3 — Thread-Safe Immutable Compat | FROZEN / NOT RECOMMENDED]</b>
  * Unified snapshot-safe {@link Message.Builder} base class for Architecture v3
  * (Immutable Base + External COW Overlay).
+ *
+ * <p><b>Maintenance status:</b> Frozen. Prefer <b>Mode 1</b> ({@code lazy-proto-core}) or
+ * <b>Mode 2</b> ({@link AbstractMutableCompatMessage}) for target single-threaded workloads.
  *
  * <p>All write operations (`set*`, `clear()`, `mergeFrom()`) mutate only external overlays.
  * Calling {@link #build()} freezes the base and active overlays in O(1) without deep copying;
@@ -36,10 +43,42 @@ public abstract class AbstractLazyBuilder<
     protected Base base;
     protected Ov overlay;
     private WireWriter cachedWriter;
+    private long contentVersion = 1L;
+    private long encodedCellVersion = -1L;
+    private AbstractLazyMessage.EncodedOutputCell encodedCell;
 
     protected AbstractLazyBuilder(Base initialBase, Ov initialOverlay) {
         this.base = initialBase;
         this.overlay = initialOverlay;
+    }
+
+    public final long contentVersion() {
+        return contentVersion;
+    }
+
+    protected final void bumpContentVersion() {
+        contentVersion++;
+        encodedCell = null;
+        encodedCellVersion = -1L;
+    }
+
+    /**
+     * Shares an immutable {@link AbstractLazyMessage.EncodedOutputCell} from a parent snapshot
+     * (e.g. via {@code toBuilder()}) so unmodified sibling branches reuse the exact same cached
+     * encoding without re-encoding; the first mutation on this branch detaches via {@link #bumpContentVersion()}.
+     */
+    public final void inheritCachedEncodedFrom(M source) {
+        if (source != null) {
+            this.encodedCell = source.getOrCreateEncodedCell();
+            this.encodedCellVersion = this.contentVersion;
+        }
+    }
+
+    public final void inheritCachedEncodedFrom(AbstractLazyBuilder<M, B, Base, Ov> source) {
+        if (source != null && source.encodedCell != null && source.encodedCellVersion == source.contentVersion) {
+            this.encodedCell = source.encodedCell;
+            this.encodedCellVersion = this.contentVersion;
+        }
     }
 
     protected boolean isBoundToParent() {
@@ -82,6 +121,7 @@ public abstract class AbstractLazyBuilder<
             this.overlay = copyMutableOverlay(this.overlay);
         }
         this.overlay.invalidateSizeCache();
+        bumpContentVersion();
         return this.overlay;
     }
 
@@ -116,6 +156,7 @@ public abstract class AbstractLazyBuilder<
             }
         }
         onAfterReuse();
+        bumpContentVersion();
         return self();
     }
 
@@ -136,6 +177,7 @@ public abstract class AbstractLazyBuilder<
         if (this.overlay != null) {
             this.overlay = null;
         }
+        bumpContentVersion();
         return self();
     }
 
@@ -150,6 +192,7 @@ public abstract class AbstractLazyBuilder<
         if (this.overlay != null) {
             this.overlay = null;
         }
+        bumpContentVersion();
         return self();
     }
 
@@ -170,6 +213,7 @@ public abstract class AbstractLazyBuilder<
                 resetOverlayInPlace(this.overlay);
             }
         }
+        bumpContentVersion();
         return self();
     }
 
@@ -181,7 +225,16 @@ public abstract class AbstractLazyBuilder<
         if (o != null) {
             o.freeze();
         }
-        return wrapAsMessage(b, o);
+        M msg = wrapAsMessage(b, o);
+        if (!isBoundToParent()) {
+            if (encodedCell != null && encodedCellVersion == contentVersion) {
+                msg.bindEncodedCell(encodedCell);
+            } else {
+                encodedCell = msg.getOrCreateEncodedCell();
+                encodedCellVersion = contentVersion;
+            }
+        }
+        return msg;
     }
 
     @Override
@@ -206,7 +259,82 @@ public abstract class AbstractLazyBuilder<
     }
 
     public byte[] toByteArray() {
+        if (!isBoundToParent() && encodedCell != null && encodedCellVersion == contentVersion) {
+            byte[] cached = encodedCell.encodedBytes;
+            if (cached != null) {
+                return java.util.Arrays.copyOf(cached, cached.length);
+            }
+        }
         return WireMergeEngine.toByteArray(resolveReadBase(), resolveReadOverlay(), mergeAdapter());
+    }
+
+    private byte[] getOrComputeBuilderCachedEncoded() {
+        if (isBoundToParent()) {
+            return WireMergeEngine.toByteArray(resolveReadBase(), resolveReadOverlay(), mergeAdapter());
+        }
+        AbstractLazyMessage.EncodedOutputCell cell = this.encodedCell;
+        if (cell == null || encodedCellVersion != contentVersion) {
+            cell = new AbstractLazyMessage.EncodedOutputCell();
+            this.encodedCell = cell;
+            this.encodedCellVersion = contentVersion;
+        }
+        byte[] bytes = cell.encodedBytes;
+        if (bytes != null) {
+            return bytes;
+        }
+        synchronized (cell) {
+            bytes = cell.encodedBytes;
+            if (bytes == null) {
+                bytes = WireMergeEngine.toByteArray(resolveReadBase(), resolveReadOverlay(), mergeAdapter());
+                cell.encodedBytes = bytes;
+            }
+            return bytes;
+        }
+    }
+
+    /**
+     * Content-version-cached immutable {@link ByteString} for multi-egress fan-out.
+     * Encodes once per {@link #contentVersion()} and shares the immutable bytes with any
+     * snapshot produced by {@link #build()} and unmodified sibling branches.
+     */
+    public ByteString encodedByteString() {
+        if (isBoundToParent()) {
+            return UnsafeByteOperations.unsafeWrap(getOrComputeBuilderCachedEncoded());
+        }
+        byte[] bytes = getOrComputeBuilderCachedEncoded();
+        AbstractLazyMessage.EncodedOutputCell cell = this.encodedCell;
+        ByteString bs = cell.encodedByteString;
+        if (bs != null) {
+            return bs;
+        }
+        synchronized (cell) {
+            bs = cell.encodedByteString;
+            if (bs == null) {
+                bs = UnsafeByteOperations.unsafeWrap(bytes);
+                cell.encodedByteString = bs;
+            }
+            return bs;
+        }
+    }
+
+    public ByteBuffer asReadOnlyEncodedBuffer() {
+        return ByteBuffer.wrap(getOrComputeBuilderCachedEncoded()).asReadOnlyBuffer();
+    }
+
+    public int writeEncodedTo(byte[] target, int targetOffset) {
+        byte[] bytes = getOrComputeBuilderCachedEncoded();
+        System.arraycopy(bytes, 0, target, targetOffset, bytes.length);
+        return bytes.length;
+    }
+
+    public void writeEncodedTo(OutputStream output) throws IOException {
+        byte[] bytes = getOrComputeBuilderCachedEncoded();
+        output.write(bytes);
+    }
+
+    public boolean hasCachedEncoded() {
+        return !isBoundToParent() && encodedCell != null
+                && encodedCellVersion == contentVersion && encodedCell.encodedBytes != null;
     }
 
     public int writeToBuffer(byte[] target, int targetOffset) {

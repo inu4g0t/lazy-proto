@@ -99,6 +99,11 @@ public final class RawOrderEnvelope {
     private long totalCents;
 
     private WireWriter cachedWriter;
+    private long contentVersion = 1L;
+    private long encodedCacheVersion = -1L;
+    private byte[] encodedCacheBuf;
+    private int encodedCacheLen;
+    private final Utf8Slice encodedCacheSlice = new Utf8Slice();
     private final WireTape.ScanVisitor scanVisitor = this::onScanField;
     private final WireTape.DirtyEntryWriter dirtyEntryWriter = this::writeDirtyTapeEntry;
 
@@ -119,6 +124,7 @@ public final class RawOrderEnvelope {
     }
 
     private void resetState() {
+        contentVersion++;
         int oldItemCount = itemCount;
         arena.reset();
         Arrays.fill(slotTapeIdx, -1);
@@ -150,6 +156,13 @@ public final class RawOrderEnvelope {
     }
 
     public boolean isScanned() { return tape.scanned; }
+
+    public int rawLength() { return tape.rawLength; }
+
+    public boolean hasUser() {
+        ensureScanned();
+        return (presentMask & BIT_USER) != 0;
+    }
 
     public boolean isClean() {
         return !tape.multiSegment && (sameSizeDirtyMask | varSizeDirtyMask | appendedMask) == 0 && !hasDeleted;
@@ -342,6 +355,51 @@ public final class RawOrderEnvelope {
         return idx >= 0 ? tape.valueLength(idx) : 0;
     }
 
+    public Utf8Slice getPayloadSlice(Utf8Slice out) {
+        if (payloadInArena) {
+            return out.wrap(arena.buffer(),
+                    ScratchUtf8Arena.unpackOffset(payloadArenaHandle),
+                    ScratchUtf8Arena.unpackLength(payloadArenaHandle));
+        }
+        if (payloadExternal != null) {
+            return out.wrap(payloadExternal, payloadExtOff, payloadExtLen);
+        }
+        ensureScanned();
+        int idx = slotTapeIdx[SLOT_PAYLOAD];
+        return idx >= 0
+                ? out.wrap(tape.buf, tape.valueOffset(idx), tape.valueLength(idx))
+                : out.wrap(WireTape.EMPTY_BYTES, 0, 0);
+    }
+
+    public Utf8Slice getAuthTokenSlice() {
+        if ((presentMask & BIT_AUTH_TOKEN) == 0 && (decodedMask & BIT_AUTH_TOKEN) != 0) {
+            return authTokenSlice.wrap(WireTape.EMPTY_BYTES, 0, 0);
+        }
+        if (authTokenInArena) {
+            return authTokenSlice.wrap(arena.buffer(),
+                    ScratchUtf8Arena.unpackOffset(authTokenArenaHandle),
+                    ScratchUtf8Arena.unpackLength(authTokenArenaHandle));
+        }
+        ensureScanned();
+        int idx = slotTapeIdx[SLOT_AUTH_TOKEN];
+        return idx >= 0
+                ? authTokenSlice.wrap(tape.buf, tape.valueOffset(idx), tape.valueLength(idx))
+                : authTokenSlice.wrap(WireTape.EMPTY_BYTES, 0, 0);
+    }
+
+    public Utf8Slice getTraceIdSlice() {
+        if (traceIdInArena) {
+            return traceIdSlice.wrap(arena.buffer(),
+                    ScratchUtf8Arena.unpackOffset(traceIdArenaHandle),
+                    ScratchUtf8Arena.unpackLength(traceIdArenaHandle));
+        }
+        ensureScanned();
+        int idx = slotTapeIdx[SLOT_TRACE_ID];
+        return idx >= 0
+                ? traceIdSlice.wrap(tape.buf, tape.valueOffset(idx), tape.valueLength(idx))
+                : traceIdSlice.wrap(WireTape.EMPTY_BYTES, 0, 0);
+    }
+
     public String getAuthToken() {
         if ((presentMask & BIT_AUTH_TOKEN) == 0 && (decodedMask & BIT_AUTH_TOKEN) != 0) return "";
         if ((decodedMask & BIT_AUTH_TOKEN) == 0) {
@@ -474,6 +532,7 @@ public final class RawOrderEnvelope {
         } else {
             this.varSizeDirtyMask &= ~BIT_AUTH_TOKEN;
         }
+        contentVersion++;
         return this;
     }
 
@@ -510,6 +569,7 @@ public final class RawOrderEnvelope {
         presentMask |= BIT_ITEMS;
         appendedMask |= BIT_ITEMS;
         varSizeDirtyMask |= BIT_ITEMS;
+        contentVersion++;
         return item;
     }
 
@@ -528,6 +588,7 @@ public final class RawOrderEnvelope {
     }
 
     private void markModified(int slot, int bit, int expectedWt, int newValLen) {
+        contentVersion++;
         int idx = slotTapeIdx[slot];
         if (idx >= 0) {
             if (tape.wireType(idx) == expectedWt && tape.valueLength(idx) == newValLen) {
@@ -547,6 +608,7 @@ public final class RawOrderEnvelope {
     }
 
     void onUserMutated() {
+        contentVersion++;
         presentMask |= BIT_USER;
         if (userSegCount > 0) {
             if (userSegCount == 1 && user.isSameSizeDirtyOnly()) {
@@ -570,6 +632,7 @@ public final class RawOrderEnvelope {
     }
 
     void onItemMutated(int itemIdx) {
+        contentVersion++;
         if (itemIdx >= itemCount) return;
         RawLineItem item = activeItems[itemIdx];
         byte oldState = activeItemStates[itemIdx];
@@ -599,6 +662,45 @@ public final class RawOrderEnvelope {
             sameSizeDirtyMask &= ~BIT_ITEMS;
             if (appendedItemCount == 0) varSizeDirtyMask &= ~BIT_ITEMS;
         }
+    }
+
+    public long contentVersion() {
+        return contentVersion;
+    }
+
+    public boolean hasCachedEncoded() {
+        return encodedCacheVersion == contentVersion && encodedCacheBuf != null;
+    }
+
+    /**
+     * Opt-in content-version-cached output view for multi-egress fan-out.
+     * Encodes once per {@link #contentVersion()} into a reusable internal buffer;
+     * subsequent sends at the same version reuse the slice with 0 allocations.
+     * Valid until the next mutation, child mutation, {@link #wrap(byte[], int, int)}, or {@link #initScratch()}.
+     */
+    public Utf8Slice cachedEncodedView() {
+        if (encodedCacheVersion != contentVersion || encodedCacheBuf == null) {
+            int max = maxSerializedSize();
+            if (encodedCacheBuf == null || encodedCacheBuf.length < max) {
+                encodedCacheBuf = new byte[Math.max(max, 64)];
+            }
+            encodedCacheLen = writeToBuffer(encodedCacheBuf, 0);
+            encodedCacheVersion = contentVersion;
+        }
+        return encodedCacheSlice.wrap(encodedCacheBuf, 0, encodedCacheLen);
+    }
+
+    public int writeCachedToBuffer(byte[] target, int targetOffset) {
+        Utf8Slice s = cachedEncodedView();
+        System.arraycopy(s.array(), s.offset(), target, targetOffset, s.length());
+        return s.length();
+    }
+
+    public byte[] copyEncodedBytes() {
+        Utf8Slice s = cachedEncodedView();
+        byte[] out = new byte[s.length()];
+        System.arraycopy(s.array(), s.offset(), out, 0, s.length());
+        return out;
     }
 
     // ==================== 1-Pass Input-Reusing Serialization ====================
@@ -637,7 +739,7 @@ public final class RawOrderEnvelope {
             int len = ScratchUtf8Arena.unpackLength(buyerNameArenaHandle);
             sz += 1 + WireWriter.varint32Size(len) + len;
         }
-        if ((d & BIT_STATUS) != 0) sz += 1 + WireWriter.varint32Size(status);
+        if ((d & BIT_STATUS) != 0) sz += 1 + WireWriter.varint64Size(status);
         if ((d & BIT_UPDATED_AT) != 0) sz += 1 + 8;
         if ((d & BIT_USER) != 0) {
             int usz = user.maxSerializedSize();
@@ -811,6 +913,7 @@ public final class RawOrderEnvelope {
         private static final int BIT_USER_ID = 1, BIT_CITY = 2, BIT_VIP = 4, BIT_SCORE = 8, BIT_EMAIL = 16;
 
         private final RawOrderEnvelope parent;
+        private final ScratchUtf8Arena arena;
         private final WireTape tape = new WireTape(8);
         private final int[] slotTapeIdx = new int[5];
         private final WireTape.ScanVisitor scanVisitor = this::onScan;
@@ -826,15 +929,22 @@ public final class RawOrderEnvelope {
         private String emailCache;
         private long emailArenaHandle;
         private boolean emailInArena;
+        private WireWriter cachedWriter;
+
+        public RawUserProfile() {
+            this(null);
+        }
 
         RawUserProfile(RawOrderEnvelope parent) {
             this.parent = parent;
+            this.arena = parent != null ? parent.arena : new ScratchUtf8Arena(64);
             Arrays.fill(slotTapeIdx, -1);
         }
 
-        void wrap(byte[] buf, int off, int len) {
+        public RawUserProfile wrap(byte[] buf, int off, int len) {
             tape.reset(buf, off, len);
             resetLocal();
+            return this;
         }
 
         void wrapMultiSegments(WireTape parentTape, int[] segIndices, int segCount) {
@@ -853,12 +963,14 @@ public final class RawOrderEnvelope {
             tape.rawLength = total;
         }
 
-        void initScratch() {
+        public RawUserProfile initScratch() {
             tape.resetEmpty();
             resetLocal();
+            return this;
         }
 
         private void resetLocal() {
+            if (parent == null) arena.reset();
             Arrays.fill(slotTapeIdx, -1);
             decodedMask = 0;
             sameSizeDirtyMask = 0;
@@ -870,12 +982,39 @@ public final class RawOrderEnvelope {
             emailInArena = false;
         }
 
-        boolean isClean() {
+        public boolean isScanned() { return tape.scanned; }
+        public int rawLength() { return tape.rawLength; }
+
+        public boolean isClean() {
             return !tape.multiSegment && (sameSizeDirtyMask | varSizeDirtyMask | appendedMask) == 0;
         }
 
-        boolean isSameSizeDirtyOnly() {
+        public boolean isSameSizeDirtyOnly() {
             return !tape.multiSegment && (varSizeDirtyMask | appendedMask) == 0 && sameSizeDirtyMask != 0;
+        }
+
+        public Utf8Slice getCitySlice(Utf8Slice out) {
+            if (cityInArena) {
+                return out.wrap(arena.buffer(),
+                        ScratchUtf8Arena.unpackOffset(cityArenaHandle),
+                        ScratchUtf8Arena.unpackLength(cityArenaHandle));
+            }
+            ensureScanned();
+            int idx = slotTapeIdx[SLOT_CITY];
+            return idx >= 0 ? out.wrap(tape.buf, tape.valueOffset(idx), tape.valueLength(idx))
+                    : out.wrap(WireTape.EMPTY_BYTES, 0, 0);
+        }
+
+        public Utf8Slice getEmailSlice(Utf8Slice out) {
+            if (emailInArena) {
+                return out.wrap(arena.buffer(),
+                        ScratchUtf8Arena.unpackOffset(emailArenaHandle),
+                        ScratchUtf8Arena.unpackLength(emailArenaHandle));
+            }
+            ensureScanned();
+            int idx = slotTapeIdx[SLOT_EMAIL];
+            return idx >= 0 ? out.wrap(tape.buf, tape.valueOffset(idx), tape.valueLength(idx))
+                    : out.wrap(WireTape.EMPTY_BYTES, 0, 0);
         }
 
         public void validateDeep() {
@@ -926,7 +1065,7 @@ public final class RawOrderEnvelope {
                 decodedMask |= BIT_CITY;
             }
             if (cityCache == null && cityInArena) {
-                cityCache = WireReader.readStringAt(parent.arena.buffer(),
+                cityCache = WireReader.readStringAt(arena.buffer(),
                         ScratchUtf8Arena.unpackOffset(cityArenaHandle), ScratchUtf8Arena.unpackLength(cityArenaHandle));
             }
             return cityCache;
@@ -961,7 +1100,7 @@ public final class RawOrderEnvelope {
                 decodedMask |= BIT_EMAIL;
             }
             if (emailCache == null && emailInArena) {
-                emailCache = WireReader.readStringAt(parent.arena.buffer(),
+                emailCache = WireReader.readStringAt(arena.buffer(),
                         ScratchUtf8Arena.unpackOffset(emailArenaHandle), ScratchUtf8Arena.unpackLength(emailArenaHandle));
             }
             return emailCache;
@@ -972,19 +1111,19 @@ public final class RawOrderEnvelope {
             this.userId = v;
             this.decodedMask |= BIT_USER_ID;
             markModified(SLOT_USER_ID, BIT_USER_ID, WireFormat.WIRETYPE_VARINT, WireWriter.varint64Size(v));
-            parent.onUserMutated();
+            if (parent != null) parent.onUserMutated();
             return this;
         }
 
         public RawUserProfile setCity(String v) {
             ensureScanned();
             this.cityCache = v;
-            this.cityArenaHandle = parent.arena.storeString(v);
+            this.cityArenaHandle = arena.storeString(v);
             this.cityInArena = true;
             this.decodedMask |= BIT_CITY;
             markModified(SLOT_CITY, BIT_CITY, WireFormat.WIRETYPE_LENGTH_DELIMITED,
                     ScratchUtf8Arena.unpackLength(cityArenaHandle));
-            parent.onUserMutated();
+            if (parent != null) parent.onUserMutated();
             return this;
         }
 
@@ -993,7 +1132,7 @@ public final class RawOrderEnvelope {
             this.vipLevel = v;
             this.decodedMask |= BIT_VIP;
             markModified(SLOT_VIP, BIT_VIP, WireFormat.WIRETYPE_VARINT, WireWriter.varint32Size(v));
-            parent.onUserMutated();
+            if (parent != null) parent.onUserMutated();
             return this;
         }
 
@@ -1002,19 +1141,19 @@ public final class RawOrderEnvelope {
             this.score = v;
             this.decodedMask |= BIT_SCORE;
             markModified(SLOT_SCORE, BIT_SCORE, WireFormat.WIRETYPE_FIXED64, 8);
-            parent.onUserMutated();
+            if (parent != null) parent.onUserMutated();
             return this;
         }
 
         public RawUserProfile setEmail(String v) {
             ensureScanned();
             this.emailCache = v;
-            this.emailArenaHandle = parent.arena.storeString(v);
+            this.emailArenaHandle = arena.storeString(v);
             this.emailInArena = true;
             this.decodedMask |= BIT_EMAIL;
             markModified(SLOT_EMAIL, BIT_EMAIL, WireFormat.WIRETYPE_LENGTH_DELIMITED,
                     ScratchUtf8Arena.unpackLength(emailArenaHandle));
-            parent.onUserMutated();
+            if (parent != null) parent.onUserMutated();
             return this;
         }
 
@@ -1046,12 +1185,12 @@ public final class RawOrderEnvelope {
                     int patchPos = tape.valueOffset(idx) - baseOffset;
                     switch (slot) {
                         case SLOT_USER_ID -> WireWriter.patchVarint64At(target, patchPos, userId);
-                        case SLOT_CITY -> WireWriter.patchBytesAt(target, patchPos, parent.arena.buffer(),
+                        case SLOT_CITY -> WireWriter.patchBytesAt(target, patchPos, arena.buffer(),
                                 ScratchUtf8Arena.unpackOffset(cityArenaHandle),
                                 ScratchUtf8Arena.unpackLength(cityArenaHandle));
                         case SLOT_VIP -> WireWriter.patchVarint32At(target, patchPos, vipLevel);
                         case SLOT_SCORE -> WireWriter.patchFixed64At(target, patchPos, Double.doubleToRawLongBits(score));
-                        case SLOT_EMAIL -> WireWriter.patchBytesAt(target, patchPos, parent.arena.buffer(),
+                        case SLOT_EMAIL -> WireWriter.patchBytesAt(target, patchPos, arena.buffer(),
                                 ScratchUtf8Arena.unpackOffset(emailArenaHandle),
                                 ScratchUtf8Arena.unpackLength(emailArenaHandle));
                     }
@@ -1060,7 +1199,7 @@ public final class RawOrderEnvelope {
             }
         }
 
-        int maxSerializedSize() {
+        public int maxSerializedSize() {
             if (isClean() || isSameSizeDirtyOnly()) return tape.rawLength;
             int sz = tape.rawLength;
             int d = varSizeDirtyMask | appendedMask;
@@ -1076,6 +1215,32 @@ public final class RawOrderEnvelope {
                 sz += 1 + WireWriter.varint32Size(len) + len;
             }
             return sz;
+        }
+
+        public int writeToBuffer(byte[] outBuf, int outOffset) {
+            if (isClean()) {
+                int len = tape.rawLength;
+                if (len > 0) System.arraycopy(tape.buf, tape.rawOffset, outBuf, outOffset, len);
+                return len;
+            }
+            if (isSameSizeDirtyOnly()) {
+                int len = tape.rawLength;
+                if (len > 0) System.arraycopy(tape.buf, tape.rawOffset, outBuf, outOffset, len);
+                applyInPlacePatches(outBuf, tape.rawOffset - outOffset);
+                return len;
+            }
+            WireWriter w = cachedWriter;
+            if (w == null) { w = new WireWriter(outBuf, outOffset); cachedWriter = w; }
+            else w.reset(outBuf, outOffset);
+            writeSplicedTo(w);
+            return w.position() - outOffset;
+        }
+
+        public byte[] toByteArray() {
+            int max = maxSerializedSize();
+            byte[] tmp = new byte[max];
+            int len = writeToBuffer(tmp, 0);
+            return len == max ? tmp : Arrays.copyOf(tmp, len);
         }
 
         void writeSplicedTo(WireWriter w) {
@@ -1105,13 +1270,13 @@ public final class RawOrderEnvelope {
                 case 1 -> { if (userId != 0L || slotTapeIdx[0] >= 0) { w.writeTag(1, WireFormat.WIRETYPE_VARINT); w.writeVarint64(userId); } }
                 case 2 -> {
                     int len = cityInArena ? ScratchUtf8Arena.unpackLength(cityArenaHandle) : 0;
-                    if (len > 0 || slotTapeIdx[1] >= 0) w.writeLengthDelimitedBytes(2, parent.arena.buffer(), ScratchUtf8Arena.unpackOffset(cityArenaHandle), len);
+                    if (len > 0 || slotTapeIdx[1] >= 0) w.writeLengthDelimitedBytes(2, arena.buffer(), ScratchUtf8Arena.unpackOffset(cityArenaHandle), len);
                 }
                 case 3 -> { if (vipLevel != 0 || slotTapeIdx[2] >= 0) { w.writeTag(3, WireFormat.WIRETYPE_VARINT); w.writeVarint32(vipLevel); } }
                 case 4 -> { if (score != 0.0 || slotTapeIdx[3] >= 0) { w.writeTag(4, WireFormat.WIRETYPE_FIXED64); w.writeDouble(score); } }
                 case 5 -> {
                     int len = emailInArena ? ScratchUtf8Arena.unpackLength(emailArenaHandle) : 0;
-                    if (len > 0 || slotTapeIdx[4] >= 0) w.writeLengthDelimitedBytes(5, parent.arena.buffer(), ScratchUtf8Arena.unpackOffset(emailArenaHandle), len);
+                    if (len > 0 || slotTapeIdx[4] >= 0) w.writeLengthDelimitedBytes(5, arena.buffer(), ScratchUtf8Arena.unpackOffset(emailArenaHandle), len);
                 }
             }
         }
@@ -1139,28 +1304,51 @@ public final class RawOrderEnvelope {
         public int descOff, descLen;
         private String descCache;
         private boolean descInArena;
+        private WireWriter cachedWriter;
 
         public RawLineItem() {
-            this(null, null);
+            this(null, new ScratchUtf8Arena(64));
         }
 
         RawLineItem(RawOrderEnvelope parent, ScratchUtf8Arena arena) {
             this.parent = parent;
-            this.arena = arena;
+            this.arena = arena != null ? arena : new ScratchUtf8Arena(64);
             Arrays.fill(slotTapeIdx, -1);
         }
 
-        void wrap(byte[] buf, int off, int len) {
+        public RawLineItem wrap(byte[] buf, int off, int len) {
             tape.reset(buf, off, len);
             resetLocal();
+            return this;
         }
 
-        void initScratch() {
+        public RawLineItem initScratch() {
             tape.resetEmpty();
             resetLocal();
+            return this;
+        }
+
+        public boolean isScanned() { return tape.scanned; }
+        public int rawLength() { return tape.rawLength; }
+
+        public Utf8Slice getSkuSlice(Utf8Slice out) {
+            if (skuInArena) return out.wrap(arena.buffer(), skuOff, skuLen);
+            ensureScanned();
+            int idx = slotTapeIdx[SLOT_SKU];
+            return idx >= 0 ? out.wrap(tape.buf, tape.valueOffset(idx), tape.valueLength(idx))
+                    : out.wrap(WireTape.EMPTY_BYTES, 0, 0);
+        }
+
+        public Utf8Slice getDescriptionSlice(Utf8Slice out) {
+            if (descInArena) return out.wrap(arena.buffer(), descOff, descLen);
+            ensureScanned();
+            int idx = slotTapeIdx[SLOT_DESC];
+            return idx >= 0 ? out.wrap(tape.buf, tape.valueOffset(idx), tape.valueLength(idx))
+                    : out.wrap(WireTape.EMPTY_BYTES, 0, 0);
         }
 
         private void resetLocal() {
+            if (parent == null) arena.reset();
             Arrays.fill(slotTapeIdx, -1);
             decodedMask = 0;
             sameSizeDirtyMask = 0;
@@ -1259,11 +1447,11 @@ public final class RawOrderEnvelope {
             }
         }
 
-        boolean isClean() {
+        public boolean isClean() {
             return (sameSizeDirtyMask | varSizeDirtyMask | appendedMask) == 0;
         }
 
-        boolean isSameSizeDirtyOnly() {
+        public boolean isSameSizeDirtyOnly() {
             return (varSizeDirtyMask | appendedMask) == 0 && sameSizeDirtyMask != 0;
         }
 
@@ -1445,7 +1633,7 @@ public final class RawOrderEnvelope {
             }
         }
 
-        int maxSerializedSize() {
+        public int maxSerializedSize() {
             if (isClean() || isSameSizeDirtyOnly()) return tape.rawLength;
             int sz = tape.rawLength;
             int d = varSizeDirtyMask | appendedMask;
@@ -1455,6 +1643,32 @@ public final class RawOrderEnvelope {
             if ((d & BIT_PRICE) != 0) sz += 1 + WireWriter.varint64Size(priceCents);
             if ((d & BIT_DESC) != 0 && descInArena) sz += 1 + WireWriter.varint32Size(descLen) + descLen;
             return sz;
+        }
+
+        public int writeToBuffer(byte[] outBuf, int outOffset) {
+            if (isClean()) {
+                int len = tape.rawLength;
+                if (len > 0) System.arraycopy(tape.buf, tape.rawOffset, outBuf, outOffset, len);
+                return len;
+            }
+            if (isSameSizeDirtyOnly()) {
+                int len = tape.rawLength;
+                if (len > 0) System.arraycopy(tape.buf, tape.rawOffset, outBuf, outOffset, len);
+                applyInPlacePatches(outBuf, tape.rawOffset - outOffset);
+                return len;
+            }
+            WireWriter w = cachedWriter;
+            if (w == null) { w = new WireWriter(outBuf, outOffset); cachedWriter = w; }
+            else w.reset(outBuf, outOffset);
+            writeSplicedTo(w);
+            return w.position() - outOffset;
+        }
+
+        public byte[] toByteArray() {
+            int max = maxSerializedSize();
+            byte[] tmp = new byte[max];
+            int len = writeToBuffer(tmp, 0);
+            return len == max ? tmp : Arrays.copyOf(tmp, len);
         }
 
         void writeSplicedTo(WireWriter w) {

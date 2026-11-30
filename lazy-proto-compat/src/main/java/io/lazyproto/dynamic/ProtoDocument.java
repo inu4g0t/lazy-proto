@@ -122,7 +122,9 @@ public final class ProtoDocument extends AbstractLazyMessage<ProtoDocument, Prot
 
     @Override
     public Builder toBuilder() {
-        return new Builder(base, overlay != null ? overlay.copyMutable() : null);
+        Builder b = new Builder(base, overlay != null ? overlay.copyMutable() : null);
+        b.inheritCachedEncodedFrom(this);
+        return b;
     }
 
     // ==================== Immutable DocBase (WireTape) ====================
@@ -181,6 +183,18 @@ public final class ProtoDocument extends AbstractLazyMessage<ProtoDocument, Prot
             }
             for (int i = tapeCount - 1; i >= 0; i--) {
                 if (tapeFieldNumber(i) == fieldNumber) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        public int findLastTapeIdxOfType(int fieldNumber, int expectedWireType) {
+            int last = findLastTapeIdx(fieldNumber);
+            if (last < 0) return -1;
+            if (tapeWireType(last) == expectedWireType) return last;
+            for (int i = last - 1; i >= 0; i--) {
+                if (tapeFieldNumber(i) == fieldNumber && tapeWireType(i) == expectedWireType) {
                     return i;
                 }
             }
@@ -510,8 +524,8 @@ public final class ProtoDocument extends AbstractLazyMessage<ProtoDocument, Prot
                     if (st == STATE_SUBDOC) return 0;
                 }
             }
-            int tapeIdx = base.findLastTapeIdx(fieldNumber);
-            if (tapeIdx < 0 || base.tapeWireType(tapeIdx) != WireFormat.WIRETYPE_VARINT) {
+            int tapeIdx = base.findLastTapeIdxOfType(fieldNumber, WireFormat.WIRETYPE_VARINT);
+            if (tapeIdx < 0) {
                 return 0;
             }
             return WireReader.readVarint32At(base.rawBuffer(), base.tapeValueOffset(tapeIdx));
@@ -529,8 +543,8 @@ public final class ProtoDocument extends AbstractLazyMessage<ProtoDocument, Prot
                     if (st == STATE_SUBDOC) return 0L;
                 }
             }
-            int tapeIdx = base.findLastTapeIdx(fieldNumber);
-            if (tapeIdx < 0 || base.tapeWireType(tapeIdx) != WireFormat.WIRETYPE_VARINT) {
+            int tapeIdx = base.findLastTapeIdxOfType(fieldNumber, WireFormat.WIRETYPE_VARINT);
+            if (tapeIdx < 0) {
                 return 0L;
             }
             return WireReader.readVarint64At(base.rawBuffer(), base.tapeValueOffset(tapeIdx));
@@ -548,8 +562,8 @@ public final class ProtoDocument extends AbstractLazyMessage<ProtoDocument, Prot
                     if (st == STATE_SUBDOC) return 0;
                 }
             }
-            int tapeIdx = base.findLastTapeIdx(fieldNumber);
-            if (tapeIdx < 0 || base.tapeWireType(tapeIdx) != WireFormat.WIRETYPE_FIXED32) {
+            int tapeIdx = base.findLastTapeIdxOfType(fieldNumber, WireFormat.WIRETYPE_FIXED32);
+            if (tapeIdx < 0) {
                 return 0;
             }
             return WireReader.readFixed32At(base.rawBuffer(), base.tapeValueOffset(tapeIdx));
@@ -567,8 +581,8 @@ public final class ProtoDocument extends AbstractLazyMessage<ProtoDocument, Prot
                     if (st == STATE_SUBDOC) return 0L;
                 }
             }
-            int tapeIdx = base.findLastTapeIdx(fieldNumber);
-            if (tapeIdx < 0 || base.tapeWireType(tapeIdx) != WireFormat.WIRETYPE_FIXED64) {
+            int tapeIdx = base.findLastTapeIdxOfType(fieldNumber, WireFormat.WIRETYPE_FIXED64);
+            if (tapeIdx < 0) {
                 return 0L;
             }
             return WireReader.readFixed64At(base.rawBuffer(), base.tapeValueOffset(tapeIdx));
@@ -591,8 +605,8 @@ public final class ProtoDocument extends AbstractLazyMessage<ProtoDocument, Prot
                     }
                 }
             }
-            int tapeIdx = base.findLastTapeIdx(fieldNumber);
-            if (tapeIdx < 0 || base.tapeWireType(tapeIdx) != WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+            int tapeIdx = base.findLastTapeIdxOfType(fieldNumber, WireFormat.WIRETYPE_LENGTH_DELIMITED);
+            if (tapeIdx < 0) {
                 return slice.wrap(ImmutableWireBase.EMPTY_BYTES, 0, 0);
             }
             return slice.wrap(base.rawBuffer(), base.tapeValueOffset(tapeIdx), base.tapeValueLength(tapeIdx));
@@ -613,8 +627,8 @@ public final class ProtoDocument extends AbstractLazyMessage<ProtoDocument, Prot
                     }
                 }
             }
-            int tapeIdx = base.findLastTapeIdx(fieldNumber);
-            if (tapeIdx < 0 || base.tapeWireType(tapeIdx) != WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+            int tapeIdx = base.findLastTapeIdxOfType(fieldNumber, WireFormat.WIRETYPE_LENGTH_DELIMITED);
+            if (tapeIdx < 0) {
                 return "";
             }
             return WireReader.readStringAt(base.rawBuffer(), base.tapeValueOffset(tapeIdx), base.tapeValueLength(tapeIdx));
@@ -1225,7 +1239,9 @@ public final class ProtoDocument extends AbstractLazyMessage<ProtoDocument, Prot
             DocBase b = resolveReadBase();
             DocOverlay o = resolveReadOverlay();
             b.freeze();
-            return new Builder(b, o != null ? o.copyMutable() : null);
+            Builder copy = new Builder(b, o != null ? o.copyMutable() : null);
+            copy.inheritCachedEncodedFrom(this);
+            return copy;
         }
     }
 }

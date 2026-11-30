@@ -6,15 +6,26 @@ import com.google.protobuf.Descriptors;
 import com.google.protobuf.Message;
 import com.google.protobuf.Parser;
 import com.google.protobuf.UnknownFieldSet;
+import com.google.protobuf.UnsafeByteOperations;
 import io.lazyproto.wire.WireWriter;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
 /**
- * Strictly immutable base class for all lazy-proto {@link Message} snapshots (Architecture v3).
+ * <b>[Mode 3 — Thread-Safe Immutable Compat | FROZEN / NOT RECOMMENDED]</b>
+ * Strictly immutable base class for thread-safe lazy-proto {@link Message} snapshots (Architecture v3).
+ *
+ * <p><b>Maintenance status:</b> This mode is <b>frozen</b> and not recommended for new workloads.
+ * For single-threaded high-throughput workloads, prefer <b>Mode 1</b> ({@code lazy-proto-core}
+ * {@code Raw*} / {@code RawWireView}) or <b>Mode 2</b> ({@link AbstractMutableCompatMessage}
+ * non-thread-safe single-layer {@code Message}/{@code Builder} compat, which removes Base/Overlay
+ * and COW allocation overhead). For cross-thread async sends, hand off immutable encoded bytes at
+ * the egress boundary via {@code copyEncodedBytes()} / {@code toByteArray()}.
  *
  * <p>Every instance pairs a frozen {@link ImmutableWireBase} (read-only raw input slice + lazy
  * FieldTape) with an optional frozen external {@link WireOverlay}. Exposes zero public mutators;
@@ -25,8 +36,18 @@ public abstract class AbstractLazyMessage<
         B extends ImmutableWireBase,
         O extends WireOverlay> implements Message {
 
+    /**
+     * Thread-safe, write-once immutable cache cell shared across an immutable snapshot
+     * and any unmodified sibling branches created via {@code toBuilder()}.
+     */
+    static final class EncodedOutputCell {
+        volatile byte[] encodedBytes;
+        volatile ByteString encodedByteString;
+    }
+
     protected final B base;
     protected final O overlay;
+    private EncodedOutputCell encodedCell;
 
     protected AbstractLazyMessage(B base, O overlay) {
         base.freeze();
@@ -37,6 +58,42 @@ public abstract class AbstractLazyMessage<
         this.overlay = overlay;
     }
 
+    final EncodedOutputCell getOrCreateEncodedCell() {
+        EncodedOutputCell cell = this.encodedCell;
+        if (cell == null) {
+            synchronized (this) {
+                cell = this.encodedCell;
+                if (cell == null) {
+                    cell = new EncodedOutputCell();
+                    this.encodedCell = cell;
+                }
+            }
+        }
+        return cell;
+    }
+
+    final void bindEncodedCell(EncodedOutputCell cell) {
+        if (cell != null) {
+            this.encodedCell = cell;
+        }
+    }
+
+    private byte[] getOrComputeCachedEncoded() {
+        EncodedOutputCell cell = getOrCreateEncodedCell();
+        byte[] bytes = cell.encodedBytes;
+        if (bytes != null) {
+            return bytes;
+        }
+        synchronized (cell) {
+            bytes = cell.encodedBytes;
+            if (bytes == null) {
+                bytes = WireMergeEngine.toByteArray(base, overlay, mergeAdapter());
+                cell.encodedBytes = bytes;
+            }
+            return bytes;
+        }
+    }
+
     protected abstract WireMergeEngine.Adapter<B, O> mergeAdapter();
 
     protected final B base() {
@@ -44,6 +101,16 @@ public abstract class AbstractLazyMessage<
     }
 
     protected final O overlay() {
+        return overlay;
+    }
+
+    /** Internal zero-copy DAG accessor for generated Architecture v3 builders across packages. */
+    public final B internalBase() {
+        return base;
+    }
+
+    /** Internal zero-copy DAG accessor for generated Architecture v3 builders across packages. */
+    public final O internalOverlay() {
         return overlay;
     }
 
@@ -91,6 +158,13 @@ public abstract class AbstractLazyMessage<
 
     @Override
     public byte[] toByteArray() {
+        EncodedOutputCell cell = this.encodedCell;
+        if (cell != null) {
+            byte[] cached = cell.encodedBytes;
+            if (cached != null) {
+                return Arrays.copyOf(cached, cached.length);
+            }
+        }
         return WireMergeEngine.toByteArray(base, overlay, mergeAdapter());
     }
 
@@ -102,9 +176,62 @@ public abstract class AbstractLazyMessage<
         WireMergeEngine.writeSplicedTo(base, overlay, mergeAdapter(), writer);
     }
 
+    /**
+     * Returns an immutable, content-version-cached {@link ByteString} of the final serialized output.
+     * Encodes once on first call and shares the exact immutable bytes across all subsequent calls,
+     * concurrent async sends, and unmodified sibling branches created via {@code toBuilder()}.
+     */
+    public ByteString encodedByteString() {
+        EncodedOutputCell cell = getOrCreateEncodedCell();
+        ByteString bs = cell.encodedByteString;
+        if (bs != null) {
+            return bs;
+        }
+        byte[] bytes = getOrComputeCachedEncoded();
+        synchronized (cell) {
+            bs = cell.encodedByteString;
+            if (bs == null) {
+                bs = UnsafeByteOperations.unsafeWrap(bytes);
+                cell.encodedByteString = bs;
+            }
+            return bs;
+        }
+    }
+
+    /**
+     * Returns a zero-copy read-only {@link ByteBuffer} over the immutable cached serialized output.
+     * Safe for concurrent multi-egress and asynchronous I/O holds.
+     */
+    public ByteBuffer asReadOnlyEncodedBuffer() {
+        return ByteBuffer.wrap(getOrComputeCachedEncoded()).asReadOnlyBuffer();
+    }
+
+    /**
+     * Copies the cached serialized output into {@code target} at {@code targetOffset}, encoding once
+     * on first call and reusing the cached bytes on subsequent fan-out sends.
+     */
+    public int writeEncodedTo(byte[] target, int targetOffset) {
+        byte[] bytes = getOrComputeCachedEncoded();
+        System.arraycopy(bytes, 0, target, targetOffset, bytes.length);
+        return bytes.length;
+    }
+
+    /**
+     * Writes the cached serialized output to {@code output}, encoding once on first call.
+     */
+    public void writeEncodedTo(OutputStream output) throws IOException {
+        byte[] bytes = getOrComputeCachedEncoded();
+        output.write(bytes);
+    }
+
+    public boolean hasCachedEncoded() {
+        EncodedOutputCell cell = this.encodedCell;
+        return cell != null && cell.encodedBytes != null;
+    }
+
     @Override
     public ByteString toByteString() {
-        return WireMergeEngine.toByteString(base, overlay, mergeAdapter());
+        return encodedByteString();
     }
 
     @Override

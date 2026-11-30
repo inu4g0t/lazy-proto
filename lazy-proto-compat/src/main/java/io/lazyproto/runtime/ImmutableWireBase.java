@@ -10,7 +10,12 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 
 /**
+ * <b>[Mode 3 — Thread-Safe Immutable Compat | FROZEN / NOT RECOMMENDED]</b>
  * Immutable wire-slice base with lazily populated, read-only 128-bit {@code FieldTape}.
+ *
+ * <p><b>Maintenance status:</b> Frozen. Retained for historical Mode 3 compatibility and benchmarks;
+ * new development focuses on Mode 1 ({@code lazy-proto-core}) and Mode 2
+ * ({@link AbstractMutableCompatMessage}).
  *
  * <p>Architecture v3 core invariant: once scanned (or frozen), an {@code ImmutableWireBase} is
  * 100% read-only, contains zero mutation flags or parent back-pointers, and can be shared safely

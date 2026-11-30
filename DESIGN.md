@@ -1,11 +1,11 @@
 # Lazy-Proto 深度架构与跨语言性能设计文档
 
-> **项目定位**：一个性能优先（Performance-First）的 Protocol Buffers 操纵引擎与代码生成框架。  
-> **核心思想**：借鉴 `json-iterator` (`jsoniter`) 的 `LazyAny` / Tape 延迟解析思想，结合 `LightProto` / `ProtoZero` / `simdjson` 的底层内存布局，将架构清晰划分为 **极简高性能底层（Lower-Level Input-Bytes Wrapper）** 与 **Java 中间接口兼容层（Intermediate Compatibility Layer）**，实现 **按需延迟反序列化（Lazy Deserialization）** 与 **最大化复用输入的拼接式序列化（Input-Reusing Splicing Serialization）**。  
-> **分层取舍**：
-> - **Lower Level Core（Java `io.lazyproto.core` / C++ `lazy_proto.hpp`）**：极简 API、零 Protobuf 官方接口税、单线程可变 Input-Bytes Wrapper（按需扫描、读写统一缓存、自动脏状态冒泡、1-Pass 投机长度回填）；
-> - **C++ 定位**：**不追求任何 `google::protobuf::Message` 接口兼容**，直接交付纯正的 Lower-Level `WireView` 与可选强类型视图；
-> - **Java Intermediate Layer（`io.lazyproto.runtime` / `model`）**：在底层之上提供面向生态的 `Message` / `Builder` / `XxxOrBuilder` 适配与 `build()` 不可变快照隔离（仍主动裁剪 `equals`、`hashCode`、反射 `Descriptor` 与 `UnknownFieldSet`）。
+> **项目定位**：面向**特定高性能数据面场景**（单线程 EventLoop / Thread-per-Core 网关、RPC 代理、路由、脱敏、字段富化、多路扇出）的 Protocol Buffers 操纵引擎。**本项目聚焦特定高收益场景，不试图覆盖所有通用 Protobuf 需求。**  
+> **核心思想**：借鉴 `json-iterator` (`jsoniter`) 的 `LazyAny` / Tape 延迟解析思想，结合 `LightProto` / `ProtoZero` / `simdjson` 的底层内存布局，实现 **按需延迟反序列化（Lazy Deserialization）** 与 **最大化复用输入的拼接式序列化（Input-Reusing Splicing Serialization）**。  
+> **三级模式定位（明确线程安全取舍）**：
+> - **Mode 1 — Lower Level Core（主推荐，Java `io.lazyproto.core` / C++20 `cpp/include/lazyproto/`）**：极简 API、零 Protobuf 官方接口税、单线程可变 Input-Bytes Wrapper（按需扫描、读写统一缓存、自动脏状态冒泡、1-Pass 投机长度回填、全场景 `0 B/op`）；C++ **不追求任何 `google::protobuf::Message` 接口兼容**；
+> - **Mode 2 — Non-Thread-Safe Java Compat（推荐兼容模式：`AbstractMutableCompatMessage` / `MutableOrderProto`）**：放弃线程安全与不可变快照，将 `Message` + `Builder` + `OrBuilder` 合一为单层轻量适配壳直连 `lazy-proto-core`，零锁/零 COW/零 Base+Overlay 拆分，性能几乎追平 Mode 1（`0 B/op`，代码量仅为 Mode 3 的 ~1/6）；
+> - **Mode 3 — Thread-Safe Immutable Compat（不推荐 · 已冻结开发 / Frozen：`AbstractLazyMessage` / Architecture v3）**：以不可变底座 + 外挂 COW Overlay 换取多线程只读快照安全，因引入 ~6× 结构复杂度与显著的重写入分配税，**现已冻结开发**，仅保留为历史基线；跨线程异步交接推荐在 Mode 1/Mode 2 出口边界通过 `copyEncodedBytes()` / `toByteArray()` / C++ `shared_encoded_bytes()` 传递不可变字节。
 
 ---
 
@@ -500,19 +500,27 @@ Java 是从 `lazy-proto` 架构中**获益幅度最大**，但也是最容易被
 
 ---
 
-## 9. Java 中间接口兼容层（Architecture v3：不可变底座 + 外挂 COW Overlay）
+## 9. Java 接口兼容模式设计：Mode 2（推荐非线程安全 `MutableCompat`）与 Mode 3（已冻结线程安全 Architecture v3）
 
-> **分层定位**：第 3–7 节与 `io.lazyproto.core` 描述的是 **Lower Level（单线程可变 Input-Bytes Wrapper）**；本节专门解决 Java 生态中必须满足 `com.google.protobuf.Message` / `Builder` / `XxxOrBuilder` 与 `build()` 不可变快照语义时的 **Intermediate Compatibility Layer**。
+> **设计复盘与模式分级**：通过对比实测我们定量证明，Java Compat 层的性能税与代码复杂度（~4,500 行、B3 慢 `2.78×` 且多分配 `5.2 KB/op`）几乎全部来自“多线程不可变快照共享（Base/Overlay 拆分 + COW + 并发懒发布）”，而非 `Message`/`Builder` 接口本身。由于本项目聚焦单线程高吞吐数据面场景、不试图覆盖全场景通用 Protobuf，因此正式将 Java 兼容层区分为 **Mode 2（推荐）** 与 **Mode 3（不推荐 · 已冻结）**。
 
-在经历了前两代架构演进与两轮严格复核（[GitHub Issue #1](https://github.com/inu4g0t/lazy-proto/issues/1) 与 [Issue #2](https://github.com/inu4g0t/lazy-proto/issues/2)）后，我们洞察到一条核心定律：
+### 9.0 Mode 2（推荐兼容模式）：非线程安全单层 `MutableCompat`
 
-> **只要“写状态”还原地侵入在“原始数据索引 (`FieldTape`)”内部，不可变值语义、`build()` 快照隔离、子 `Builder` 独立构建、只读导航与并发共享之间就会持续产生结构性冲突。**
-
-为此，**Architecture v3** 将 Java 运行时彻底重构为 **“不可变原始底座（`ImmutableWireBase`） + 外挂写增量层（External COW `WireOverlay`） + 读/序列化按需融合引擎（`WireMergeEngine`）”** 的三元分离模型：
+- **核心实现**：[`AbstractMutableCompatMessage.java`](lazy-proto-compat/src/main/java/io/lazyproto/runtime/AbstractMutableCompatMessage.java) + [`MutableOrderProto.java`](lazy-proto-compat/src/main/java/io/lazyproto/model/MutableOrderProto.java)（合计 ~750 行，相比 Mode 3 缩减 ~6×）。
+- **设计要点**：
+  1. **单一类合一实现 `Message` + `Message.Builder` + `OrBuilder`**：`toBuilder()`、`build()`、`buildPartial()` 直接返回 `this`（**0 分配**）；
+  2. **零中间层直连 `lazy-proto-core`**：内部直接包装单个 `RawOrderEnvelope`（及预绑定 `MutableUserProfile` 与可复用 `MutableLineItem[]` 池），完全复用 Mode 1 的 `WireTape`、`ScratchUtf8Arena`、FP0/FP1/FP2/FP3 与 `cachedEncodedView()`；
+  3. **零并发税**：0 `volatile`、0 `synchronized`、0 `VarHandle`、0 `freeze()`、0 COW 拷贝；
+  4. **生命周期契约**：严格限定单线程复用（`reuse()` / `clear()`）；若需跨线程或异步发送，在出口边界显式调用 `toByteArray()` / `copyEncodedBytes()` 或 `clone()` 产出独立副本。
 
 ---
 
-### 9.1 三元分离模型（Immutable Base + External Overlay + Merge Engine）
+### 9.1 Mode 3（不推荐 · 已冻结开发 / Frozen）：Architecture v3（不可变底座 + 外挂 COW Overlay）
+
+> [!WARNING]
+> **冻结声明**：本节所述的线程安全不可变 Compat 模式（`AbstractLazyMessage` / `AbstractLazyBuilder` / `ImmutableWireBase` / `WireOverlay` / `WireMergeEngine` / `LazyOrderProto`）现已**冻结开发（Frozen）**，不再扩展新功能，仅保留为历史架构参考与基线测试。新业务请使用 **Mode 1（`lazy-proto-core`）** 或 **Mode 2（`MutableCompat`）**；确需多线程不可变对象树请直接使用官方 `protobuf-java`。
+
+在早期的架构演进（[GitHub Issue #1](https://github.com/inu4g0t/lazy-proto/issues/1) 与 [Issue #2](https://github.com/inu4g0t/lazy-proto/issues/2)）中，为了在懒解析结构上强行支持 `build()` 不可变快照与多线程并发只读共享，**Architecture v3** 引入了 **“不可变原始底座（`ImmutableWireBase`） + 外挂写增量层（External COW `WireOverlay`） + 读/序列化按需融合引擎（`WireMergeEngine`）”** 的三元分离模型：
 
 ```mermaid
 flowchart LR
@@ -640,6 +648,68 @@ stateDiagram-v2
    - 对于未被修改的字段，即使原始输入使用了非规范编码（如 Overlong Varint 或分段传输的子消息），序列化输出也优先保持原始字节不变；对于被修改的字段，统一按长度对比 `oldWireValueLen == newCanonicalEncodedLen` 决定走 Fast-Path 1 还是 Fast-Path 2。
 3. **受控异常裁剪契约（Fail-Fast Unsupported Contract）**：
    - `equals(Object)`、`hashCode()`、`Descriptor` 反射读写及 `UnknownFieldSet` 对象提取统一抛出 `UnsupportedOperationException`；`toString()` 仅输出 $O(1)$ 状态摘要，绝不触发未读字段反序列化。
+
+---
+
+### 10.4 协议语义与缓冲区所有权/生命周期契约矩阵
+
+为消除“不同模式（强类型 Lower Level / 通用无 Schema / Java Compat）在边界协议语义与缓冲区生命周期上的隐含假设”，下表作为本仓库的权威语义契约：
+
+| 语义维度 | 强类型 Lower Level (`RawOrderEnvelope` / `OrderEnvelopeView`) | 通用无 Schema (`RawWireView` / C++ `WireView`) | Java Compat (`LazyOrderEnvelope` / `ProtoDocument`) |
+| :--- | :--- | :--- | :--- |
+| **重复单值标量 / 字符串** | **Last-Write-Wins**（扫描时同名合法记录前序标为 `FLAG_SHADOWED`） | 扫描期保留全部原始记录；单值读按 **Last-Write-Wins**；单值写（`set*`）将前序全部标为 `FLAG_SHADOWED` | 不可变底座按 Last-Write-Wins；`Builder` 覆写写入 COW Overlay，序列化时跳过前序重复记录 |
+| **同 FieldNumber 混合 WireType**（如 `08 01 0A 01 78`） | `onScanField` 仅绑定匹配静态 Schema `wireType` 的记录，异型记录作为未知字段原样透传 | 单值读**慢路径逆向回退至最后一条匹配目标 `wireType` 的记录**（如 `getInt32(1)==1`、`getString(1)=="x"`），热路径匹配时零额外开销 | 静态 Compat 同强类型；`ProtoDocument` 同通用无 Schema（逆向回退至最后一条匹配 `wireType` 的记录） |
+| **通用视图的统一有效版本不变量**（`FieldState`） | 强类型按 Schema 区分单值与列表，互不串扰 | `RAW_CLEAN` / `SCALAR_OVERRIDE` / `SUBVIEW_OVERRIDE` / `REPEATED_PATCHED` / `DELETED` 严格统一：`set*`/`sub` 覆盖后 `repeatedCount==1`、`repeatedSub(f,0)`/`getRepeated*` 返回覆盖后的有效值；`erase` 后 `repeatedCount==0`；`REPEATED_PATCHED` 下 `getString`/`getSlice`/`sub`/`getRepeated*` 均反映已修改子项；子视图覆盖时仅当子视图直接绑定父原始 Tape 单段才允许 FP1 原地修补 | `ProtoDocument` 通过只读 `DocBase` + COW `DocOverlay` 统一读写视图 |
+| **Split Sub-Message（多段子消息合并）** | 单值嵌套子消息保留分段链表，访问时 `wrapMultiSegments()` 合并，修改后折叠至尾段输出 | `sub(f)` 收集全部 `WIRETYPE_LENGTH_DELIMITED` 分段并合并（自动忽略异型非 `LEN` 记录） | 与强类型/通用视图一致；未修改时多段原样透传 |
+| **Packed / Unpacked Repeated 标量** | 当前示例 Schema 无 packed 标量；未触碰未知 packed/unpacked 字段原样透传 | 扫描期零假设：未触碰的 unpacked/packed 记录 100% 完整保留；可通过 `getSlice`/`getRepeated*` 原始访问 | 同左（未触碰原样保留；代码生成层按字段类型处理） |
+| **Proto3 默认值与 Presence** | 缺失标量返回 `0` / `""`；显式 `clear*` 跳过原始字节；支持 `has*` 判存 | 缺失字段返回 `0` / `""`，`has(fn)` 反映是否存在有效记录 | 遵循 Proto3 标量默认值与子消息 presence 语义 |
+| **未知字段保留** | **100% 自动原样透传**（位于未修改区间内直接 `memcpy`） | **100% 自动原样透传** | **100% 自动原样透传**（不提供 `UnknownFieldSet` 对象反射视图） |
+| **延迟校验 vs 深度校验** | `wrap()` 延迟到访问层校验；需入口全树强校验时显式调用 `validateDeep()` / `validate_deep()` | `wrap()` 延迟到访问层校验；损坏子消息仅在访问其子视图或深度校验时报错 | `parseFrom()` O(1) 绑定；支持显式 `validateDeep()` |
+| **`mergeFrom` 规则** | Lower Level 无 `mergeFrom`，直接通过 `wrap()`/`initScratch()` 切换输入 | 同左 | `Builder.mergeFrom(byte[]/ByteString/Message)` 遵循 Protobuf 语义合并字段并递增 `contentVersion` 使输出缓存失效 |
+| **输入缓冲区借用与失效规则** | `wrap(buf, off, len)` **借用**外部字节（不拷贝）；再次 `wrap()` / `reuse()` 后，此前获取的所有子视图引用与借用切片（`Utf8Slice` / `std::string_view`）**立即失效**；Java 长期保留小视图会锚定底层大 `byte[]`（GC Pinning） | 同左；且 `setBytes` 借用外部字节（C++ 提供 `set_bytes_copy` 拷贝进内部 Arena） | `parseFrom(byte[])` 借用只读底座数组（调用方不可事后原地篡改该数组）；跨长生命周期持有或需脱钩大数组时应显式拷贝或重新序列化 |
+| **输出缓冲区所有权与异步生命周期** | `writeToBuffer(outBuf, off)` / `merge_to(out_buf, cap)` 写入调用方缓冲区；`cachedEncodedView()` 返回**借用切片**（仅在下一次修改或 `wrap()` 前有效）；异步发送须用 `copyEncodedBytes()`（Java）或 `shared_encoded_bytes()`（C++ `std::shared_ptr<const std::string>`） | 同左 | 不可变快照 `encodedByteString()` / `asReadOnlyEncodedBuffer()` 线程安全且可安全跨越异步队列/多线程持有；`toByteArray()` 始终返回防御性拷贝 |
+
+**生命周期使用简例（安全 vs 危险）**：
+
+```java
+// [安全] Java Lower Level 同步多路扇出（复用视图 + 0 B/op 缓存切片）
+raw.wrap(inBuf, 0, inLen);
+raw.clearAuthToken();
+Utf8Slice wire = raw.cachedEncodedView(); // 本版本仅编码 1 次
+downstreamA.writeSync(wire.array(), wire.offset(), wire.length());
+downstreamB.writeSync(wire.array(), wire.offset(), wire.length());
+// 若需异步入队跨越下一次 raw.wrap(...)：
+byte[] owned = raw.copyEncodedBytes(); // 或改用不可变 Compat 快照 msg.encodedByteString()
+```
+
+```cpp
+// [安全] C++20 异步多路扇出（shared_ptr<const std::string> 跨 wrap() 免疫）
+view.wrap(in_ptr, 0, in_len);
+view.clear_auth_token();
+auto snap = view.shared_encoded_bytes(); // 1 次编码，多个异步回调共享只读缓冲
+async_send(peer_a, snap);
+async_send(peer_b, snap);
+view.wrap(next_ptr, 0, next_len); // snap 仍保持字节不可变与内存安全
+```
+
+---
+
+### 10.5 内容版本化最终输出缓存设计（Multi-Egress Fan-Out）
+
+在网关多路广播（1 次解析/脱敏 → $K$ 个下游并发写出）场景下，若每次下游写出都重跑一次 `WireMergeEngine` 拼接，会产生 $K-1$ 次冗余序列化；但如果给单路透传路径默认加缓存对象，则会破坏 `0 B/op` 热路径。为此我们按两层架构分别设计：
+
+1. **Java Compat 层（不可变快照原生缓存 + 未改分叉共享）**：
+   - 在 `AbstractLazyMessage` 中引入线程安全的延迟物化单元 **`EncodedOutputCell`**（通过 `volatile byte[]` + `volatile ByteString` 双检锁定，只编码一次）：
+     - `encodedByteString()` / `asReadOnlyEncodedBuffer()` / `writeEncodedTo(byte[], int)` / `writeEncodedTo(OutputStream)` 直接命中 `EncodedOutputCell`；
+     - `toByteArray()` 命中缓存时返回 `Arrays.copyOf` 防御性拷贝，严格保持调用方修改返回数组不污染缓存的语义；
+   - 在 `AbstractLazyBuilder` 中维护单调递增的 **`contentVersion`**：
+     - 任何直接字段写、子 Builder 脏传播、`mergeFrom`、`clear()`、`reuse()` 均调用 `bumpContentVersion()`，立即清空并脱钩旧缓存引用；
+     - `msg.toBuilder()` 与 `builder.clone()` 通过 `inheritCachedEncodedFrom(...)` 共享同一只读 `EncodedOutputCell`：若下游分支未再修改而直接 `build()` 或写出，直接零拷贝复用同一份最终编码字节；一旦该分支发生首次修改，立刻 `bumpContentVersion()` 独立分叉，不影响原快照或其他兄弟分支。
+2. **Lower Level（Java `RawOrderEnvelope` / `RawWireView` & C++20 `OrderEnvelopeView` / `WireView`）**：
+   - 仅增加轻量整型版本号 `contentVersion`（`uint64_t content_version_`），**默认 `writeToBuffer()` / `merge_to()` 路径零开销、零分配（保持原有单路 `0 B/op` 性能）**；
+   - 提供显式 **Opt-In** 缓存接口：
+     - **Java**：`cachedEncodedView()`（借用 `Utf8Slice`，首次编码进可复用内部缓冲，同版本后续命中 `~1.5 ns, 0 B/op`）、`writeCachedToBuffer(target, off)`、`copyEncodedBytes()`（异步安全拷贝）；
+     - **C++20**：`cached_encoded_view()`（借用 `std::string_view`，同版本命中 `~0.6 ns, 0 B/op`）、`write_cached_to_buffer(out, cap)`、`shared_encoded_bytes()`（返回 `std::shared_ptr<const std::string>`，安全跨越异步 I/O 与下一次 `wrap()`）。
 
 ---
 

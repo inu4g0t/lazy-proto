@@ -787,10 +787,175 @@ void run_correctness_tests() {
             LP_CHECK(dec.user().city() == oracle.user().city());
             LP_CHECK(dec.user().vip_level() == oracle.user().vip_level());
             LP_CHECK(dec.items_size() == oracle.items_size());
+            LP_CHECK(wv.repeated_count(6) == static_cast<size_t>(dec.items_size()));
             for (int i = 0; i < oracle.items_size(); i++) {
                 LP_CHECK(dec.items(i).item_id() == oracle.items(i).item_id());
                 LP_CHECK(dec.items(i).quantity() == oracle.items(i).quantity());
+                LP_CHECK(wv.repeated_sub(6, static_cast<size_t>(i)).get_int32(3) == dec.items(i).quantity());
             }
+        }
+    }
+
+    // 11. Issue #10 Regressions: Repeated effective version (Repro A/B/C), mixed wire-type,
+    //     sub-slice boundary isolation, large->small reuse, and content-versioned output cache.
+    {
+        // (a) Repro A: string override visible to get_bytes & get_repeated_bytes
+        {
+            const uint8_t str_in[] = {0x12, 0x03, 'o', 'l', 'd'};
+            for (int precache = 0; precache < 2; precache++) {
+                WireView v(str_in, sizeof(str_in));
+                if (precache) {
+                    LP_CHECK(v.get_bytes(2) == "old");
+                    LP_CHECK(v.get_repeated_bytes(2, 0) == "old");
+                }
+                v.set_bytes(2, "new");
+                LP_CHECK(v.repeated_count(2) == 1);
+                LP_CHECK(v.get_bytes(2) == "new");
+                LP_CHECK(v.get_repeated_bytes(2, 0) == "new");
+                std::string out;
+                v.merge_to(out);
+                pb::OrderEnvelope dec;
+                LP_CHECK(dec.ParseFromArray(out.data(), static_cast<int>(out.size())));
+                LP_CHECK(dec.buyer_name() == "new");
+            }
+        }
+
+        // (b) Repro B: repeated_sub(6, 0).wrap(replacement) reflected in get_repeated_bytes / get_bytes / sub / merge_to
+        {
+            const uint8_t input[] = {0x32, 0x02, 0x18, 0x01};
+            const uint8_t repl_same[] = {0x18, 0x09};
+            const uint8_t repl_var[]  = {0x18, 0x81, 0x01};
+            for (int mode = 0; mode < 2; mode++) {
+                const uint8_t* rp = mode == 0 ? repl_same : repl_var;
+                size_t rl = mode == 0 ? sizeof(repl_same) : sizeof(repl_var);
+                WireView parent(input, sizeof(input));
+                parent.repeated_sub(6, 0).wrap(rp, rl);
+                std::string got_rep(parent.get_repeated_bytes(6, 0));
+                std::string got_sng(parent.get_bytes(6));
+                LP_CHECK(got_rep.size() == rl && std::memcmp(got_rep.data(), rp, rl) == 0);
+                LP_CHECK(got_sng == got_rep);
+                LP_CHECK(parent.sub(6).get_int32(3) == (mode == 0 ? 9 : 129));
+                std::string out;
+                parent.merge_to(out);
+                pb::OrderEnvelope dec;
+                LP_CHECK(dec.ParseFromArray(out.data(), static_cast<int>(out.size())));
+                LP_CHECK(dec.items_size() == 1 && dec.items(0).quantity() == (mode == 0 ? 9 : 129));
+            }
+        }
+
+        // (c) Repro C: set_bytes after reading repeated_sub(6,0), then re-fetch repeated_sub(6,0) + child setter
+        {
+            const uint8_t input[] = {0x32, 0x02, 0x18, 0x01};
+            const uint8_t repl_same[] = {0x18, 0x09};
+            const uint8_t repl_var[]  = {0x18, 0x81, 0x01};
+            for (int mode = 0; mode < 2; mode++) {
+                const uint8_t* rp = mode == 0 ? repl_same : repl_var;
+                size_t rl = mode == 0 ? sizeof(repl_same) : sizeof(repl_var);
+                WireView parent(input, sizeof(input));
+                LP_CHECK(parent.repeated_sub(6, 0).get_int32(3) == 1);
+                parent.set_bytes_copy(6, std::string_view(reinterpret_cast<const char*>(rp), rl));
+                LP_CHECK(parent.repeated_count(6) == 1);
+                LP_CHECK(parent.repeated_sub(6, 0).get_int32(3) == (mode == 0 ? 9 : 129));
+                parent.repeated_sub(6, 0).set_int32(3, 2);
+                LP_CHECK(parent.repeated_sub(6, 0).get_int32(3) == 2);
+                std::string out;
+                parent.merge_to(out);
+                pb::OrderEnvelope dec;
+                LP_CHECK(dec.ParseFromArray(out.data(), static_cast<int>(out.size())));
+                LP_CHECK(dec.items_size() == 1 && dec.items(0).quantity() == 2);
+            }
+            // Same-size override with a DIFFERENT untouched sibling field (sku="A" -> sku="B"),
+            // then same-size child mutation on quantity (1 -> 2): must NOT revert sku to "A"!
+            const uint8_t with_sku_a[] = {0x32, 0x05, 0x12, 0x01, 'A', 0x18, 0x01};
+            const uint8_t with_sku_b[] = {0x12, 0x01, 'B', 0x18, 0x09};
+            WireView p2(with_sku_a, sizeof(with_sku_a));
+            p2.set_bytes_copy(6, std::string_view(reinterpret_cast<const char*>(with_sku_b), sizeof(with_sku_b)));
+            p2.repeated_sub(6, 0).set_int32(3, 2);
+            std::string out2;
+            p2.merge_to(out2);
+            pb::OrderEnvelope dec2;
+            LP_CHECK(dec2.ParseFromArray(out2.data(), static_cast<int>(out2.size())));
+            LP_CHECK(dec2.items_size() == 1 && dec2.items(0).sku() == "B" && dec2.items(0).quantity() == 2);
+        }
+
+        // (d) Mixed wire-type fallback (DESIGN.md:624): 08 01 0A 01 78 -> get_int32(1)==1, get_bytes(1)=="x"
+        {
+            const uint8_t mixed[] = {0x08, 0x01, 0x0A, 0x01, 0x78};
+            WireView wv(mixed, sizeof(mixed));
+            LP_CHECK(wv.get_int32(1) == 1);
+            LP_CHECK(wv.get_bytes(1) == "x");
+            pb::OrderEnvelope dec;
+            LP_CHECK(dec.ParseFromArray(mixed, sizeof(mixed)));
+            LP_CHECK(dec.order_id() == 1);
+        }
+
+        // (e) Sub-slice boundary test: valid root field #1=1 succeeds, truncated child #5 fails inside child
+        {
+            const uint8_t outer[] = {0x2A, 0x01, 0x12, 0x08, 0x01};
+            OrderEnvelopeView ov;
+            ov.wrap(outer, 0, sizeof(outer));
+            LP_CHECK(ov.order_id() == 1);
+            bool threw = false;
+            try { (void)ov.user().city(); } catch (const std::runtime_error&) { threw = true; }
+            LP_CHECK(threw);
+
+            WireView wv(outer, sizeof(outer));
+            LP_CHECK(wv.get_varint(1) == 1);
+            bool threw_wv = false;
+            try { (void)wv.sub(5).get_bytes(2); } catch (const std::runtime_error&) { threw_wv = true; }
+            LP_CHECK(threw_wv);
+        }
+
+        // (f) Content-versioned output cache & async shared_ptr immutability (OrderEnvelopeView & WireView)
+        {
+            OrderEnvelopeView ov;
+            ov.wrap(raw.data(), 0, static_cast<uint32_t>(raw.size()));
+            ov.clear_auth_token().set_status(42);
+            uint64_t v1 = ov.content_version();
+            LP_CHECK(!ov.has_cached_encoded());
+            std::string_view sv1 = ov.cached_encoded_view();
+            LP_CHECK(ov.has_cached_encoded());
+            auto shared1 = ov.shared_encoded_bytes();
+            auto shared1_again = ov.shared_encoded_bytes();
+            LP_CHECK(shared1.get() == shared1_again.get());
+            LP_CHECK(*shared1 == sv1);
+
+            // Mutate child user -> version bumps, cache invalidates, shared1 stays byte-immutable!
+            ov.mutable_user().set_city("BEIJING");
+            LP_CHECK(ov.content_version() > v1);
+            LP_CHECK(!ov.has_cached_encoded());
+            auto shared2 = ov.shared_encoded_bytes();
+            LP_CHECK(shared2.get() != shared1.get());
+
+            pb::OrderEnvelope d1, d2;
+            LP_CHECK(d1.ParseFromArray(shared1->data(), static_cast<int>(shared1->size())));
+            LP_CHECK(d2.ParseFromArray(shared2->data(), static_cast<int>(shared2->size())));
+            LP_CHECK(d1.user().city() == "SH" && d1.status() == 42 && d1.auth_token().empty());
+            LP_CHECK(d2.user().city() == "BEIJING");
+
+            // Large -> small reuse also invalidates cache while shared2 stays stable
+            pb::OrderEnvelope tiny_pb;
+            tiny_pb.set_order_id(7);
+            std::string tiny_s;
+            LP_CHECK(tiny_pb.SerializeToString(&tiny_s));
+            ov.wrap(reinterpret_cast<const uint8_t*>(tiny_s.data()), 0, static_cast<uint32_t>(tiny_s.size()));
+            LP_CHECK(!ov.has_cached_encoded());
+            LP_CHECK(ov.items_count() == 0 && ov.order_id() == 7);
+            LP_CHECK(d2.ParseFromArray(shared2->data(), static_cast<int>(shared2->size())));
+            LP_CHECK(d2.user().city() == "BEIJING");
+
+            // Generic WireView versioned cache
+            WireView wv(raw.data(), raw.size());
+            wv.erase(8).set_int32(3, 42);
+            auto ws1 = wv.shared_encoded_bytes();
+            LP_CHECK(wv.shared_encoded_bytes().get() == ws1.get());
+            wv.sub(5).set_bytes(2, "CHENGDU");
+            auto ws2 = wv.shared_encoded_bytes();
+            LP_CHECK(ws2.get() != ws1.get());
+            pb::OrderEnvelope wd1, wd2;
+            LP_CHECK(wd1.ParseFromArray(ws1->data(), static_cast<int>(ws1->size())));
+            LP_CHECK(wd2.ParseFromArray(ws2->data(), static_cast<int>(ws2->size())));
+            LP_CHECK(wd1.user().city() == "SH" && wd2.user().city() == "CHENGDU");
         }
     }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lazyproto/tape.hpp"
+#include <memory>
 
 namespace lazyproto {
 
@@ -747,6 +748,7 @@ public:
     }
 
     void wrap(const uint8_t* buf, uint32_t off, uint32_t len) noexcept {
+        content_version_++;
         buf_ = buf;
         raw_off_ = off;
         raw_len_ = len;
@@ -905,6 +907,7 @@ public:
         present_mask_ |= BIT_ITEMS;
         appended_mask_ |= BIT_ITEMS;
         var_size_dirty_mask_ |= BIT_ITEMS;
+        content_version_++;
         return *view;
     }
 
@@ -1028,6 +1031,7 @@ public:
         } else {
             var_size_dirty_mask_ &= ~BIT_AUTH_TOKEN;
         }
+        content_version_++;
         return *this;
     }
 
@@ -1124,7 +1128,59 @@ public:
         out.resize(actual);
     }
 
+    uint64_t content_version() const noexcept { return content_version_; }
+
+    bool has_cached_encoded() const noexcept {
+        return encoded_cache_version_ == content_version_;
+    }
+
+    /**
+     * Opt-in content-version-cached output view for single-thread multi-egress fan-out.
+     * Encodes once per content_version() into a reusable internal buffer (0 B/op on cache hit
+     * and steady-state reuse). Valid until next mutation, child mutation, wrap(), or init_scratch().
+     */
+    std::string_view cached_encoded_view() {
+        if (encoded_cache_version_ != content_version_) {
+            size_t cap = max_merged_size();
+            encoded_cache_.resize(cap);
+            size_t actual = write_to_buffer(reinterpret_cast<uint8_t*>(encoded_cache_.data()));
+            encoded_cache_.resize(actual);
+            encoded_cache_version_ = content_version_;
+        }
+        return encoded_cache_;
+    }
+
+    size_t write_cached_to_buffer(uint8_t* out_buf, size_t out_cap) {
+        std::string_view sv = cached_encoded_view();
+        if (out_cap < sv.size()) throw std::length_error("OrderEnvelopeView cached output buffer too small");
+        if (!sv.empty()) std::memcpy(out_buf, sv.data(), sv.size());
+        return sv.size();
+    }
+
+    /**
+     * Returns an immutable ref-counted encoded snapshot for the current content_version().
+     * Safe for asynchronous/multi-egress holds across subsequent mutations or wrap() calls.
+     */
+    std::shared_ptr<const std::string> shared_encoded_bytes() {
+        if (shared_cache_version_ != content_version_ || !shared_encoded_cache_) {
+            auto buf = std::make_shared<std::string>();
+            if (encoded_cache_version_ == content_version_) {
+                buf->assign(encoded_cache_.data(), encoded_cache_.size());
+            } else {
+                merge_to(*buf);
+            }
+            shared_encoded_cache_ = std::move(buf);
+            shared_cache_version_ = content_version_;
+        }
+        return shared_encoded_cache_;
+    }
+
 private:
+    uint64_t content_version_ = 1;
+    uint64_t encoded_cache_version_ = 0;
+    std::string encoded_cache_;
+    uint64_t shared_cache_version_ = 0;
+    std::shared_ptr<const std::string> shared_encoded_cache_;
     friend class UserProfileView;
     friend class LineItemView;
 
@@ -1239,6 +1295,7 @@ private:
     }
 
     void mark_modified(int slot, uint32_t bit, uint8_t expected_wt, uint32_t new_val_len) noexcept {
+        content_version_++;
         int32_t idx = slot_tape_idx_[slot];
         if (idx >= 0) {
             TapeEntry& e = tape_[static_cast<uint32_t>(idx)];
@@ -1259,6 +1316,7 @@ private:
     }
 
     void on_user_mutated() noexcept {
+        content_version_++;
         if (user_.is_clean()) {
             same_size_dirty_mask_ &= ~BIT_USER;
             var_size_dirty_mask_ &= ~BIT_USER;
@@ -1287,6 +1345,7 @@ private:
     }
 
     void on_item_mutated(uint32_t item_idx) noexcept {
+        content_version_++;
         if (item_idx >= item_tape_idx_.size()) return; // Appended items already set BIT_ITEMS
         const LineItemView* view = active_items_[item_idx];
         uint8_t old_state = active_item_states_[item_idx];

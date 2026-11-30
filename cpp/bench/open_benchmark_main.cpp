@@ -74,18 +74,43 @@ struct Row4 {
 
 static volatile uint64_t g_blackhole = 0;
 
+template <typename T>
+inline void do_not_optimize(T const& val) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : : "g"(val) : "memory");
+#else
+    g_blackhole += static_cast<uint64_t>(val);
+#endif
+}
+
+inline void clobber_memory() noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : : : "memory");
+#endif
+}
+
 template <typename Fn>
 BenchMetric measure(int warmup, int iters, Fn&& fn) {
     uint64_t sink = 0;
-    for (int i = 0; i < warmup; i++) sink ^= fn(i);
-    g_blackhole ^= sink;
+    for (int i = 0; i < warmup; i++) {
+        clobber_memory();
+        uint64_t r = fn(i);
+        do_not_optimize(r);
+        sink += r;
+    }
+    g_blackhole += sink;
 
     g_thread_alloc_bytes = 0;
     auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < iters; i++) sink ^= fn(i);
+    for (int i = 0; i < iters; i++) {
+        clobber_memory();
+        uint64_t r = fn(i);
+        do_not_optimize(r);
+        sink += r;
+    }
     auto t1 = std::chrono::steady_clock::now();
     uint64_t alloc = g_thread_alloc_bytes;
-    g_blackhole ^= sink;
+    g_blackhole += sink;
 
     double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / iters;
     return {ns, alloc / static_cast<uint64_t>(iters)};
@@ -457,7 +482,7 @@ static uint64_t read_pb_otel_full(const opb::OtelExportTraceRequest& req) {
         }
         for (int s = 0; s < rs.scope_spans_size(); s++) {
             const auto& ss = rs.scope_spans(s);
-            sum += ss.scope().name().size() + ss.scope().version().size();
+            sum += ss.scope().name().size() + ss.scope().version().size() + ss.schema_url().size();
             for (int i = 0; i < ss.spans_size(); i++) {
                 const auto& sp = ss.spans(i);
                 sum += sp.trace_id().size() + sp.span_id().size() + sp.parent_span_id().size()
@@ -518,6 +543,8 @@ static uint64_t read_pz_otel_full(const uint8_t* data, size_t len) {
                                 default: sp.skip(); break;
                             }
                         }
+                    } else if (ss.tag() == 3) {
+                        sum += ss.get_view().size();
                     } else ss.skip();
                 }
             } else rs.skip();
@@ -542,7 +569,7 @@ static uint64_t read_lazy_otel_full(WireView& req) {
         for (size_t s = 0; s < ssn; s++) {
             auto& ss = rs.repeated_sub(2, s);
             auto& sc = ss.sub(1);
-            sum += sc.get_bytes(1).size() + sc.get_bytes(2).size();
+            sum += sc.get_bytes(1).size() + sc.get_bytes(2).size() + ss.get_bytes(3).size();
             size_t spn = ss.repeated_count(2);
             for (size_t i = 0; i < spn; i++) {
                 auto& sp = ss.repeated_sub(2, i);
@@ -1428,6 +1455,97 @@ int main() {
     }
 
     print_table("C++20 OPEN BENCHMARKS (MediaContent / Pulsar / OpenTelemetry / Selectivity Sweep): PB-Reuse vs PB-Arena vs Protozero v1.8.2 vs lazy-proto", open_rows);
+
+    // ========================================================================
+    // TABLE 3: Issue #10-5 Multi-Egress Content-Versioned Output Cache (1x Redact + 4x Fan-Out)
+    // ========================================================================
+    {
+        auto m_parse_only = measure(W, N, [&](int) {
+            lazy_order.wrap(complex_bytes.data(), 0, static_cast<uint32_t>(complex_bytes.size()));
+            lazy_order.clear_auth_token().set_status(42);
+            return static_cast<uint64_t>(lazy_order.order_id() + lazy_order.status());
+        });
+        auto m_encode_1x = measure(W, N, [&](int) {
+            lazy_order.wrap(complex_bytes.data(), 0, static_cast<uint32_t>(complex_bytes.size()));
+            lazy_order.clear_auth_token().set_status(42);
+            return observe_output(out_buf.data(), lazy_order.write_cached_to_buffer(out_buf.data(), out_buf.size()));
+        });
+        // Warm once for pure cache-hit measurement
+        lazy_order.wrap(complex_bytes.data(), 0, static_cast<uint32_t>(complex_bytes.size()));
+        lazy_order.clear_auth_token().set_status(42);
+        (void)lazy_order.cached_encoded_view();
+        auto m_cache_hit_view = measure(W_S, N_S, [&](int) {
+            auto sv = lazy_order.cached_encoded_view();
+            return observe_output(sv.data(), sv.size());
+        });
+        auto m_cache_hit_copy = measure(W, N, [&](int) {
+            return observe_output(out_buf.data(), lazy_order.write_cached_to_buffer(out_buf.data(), out_buf.size()));
+        });
+        auto m_fanout4_uncached = measure(W, N, [&](int) {
+            lazy_order.wrap(complex_bytes.data(), 0, static_cast<uint32_t>(complex_bytes.size()));
+            lazy_order.clear_auth_token().set_status(42);
+            uint64_t s = 0;
+            for (int e = 0; e < 4; e++) {
+                s += observe_output(out_buf.data(), lazy_order.merge_to(out_buf.data(), out_buf.size()));
+            }
+            return s;
+        });
+        auto m_fanout4_cached_view = measure(W, N, [&](int) {
+            lazy_order.wrap(complex_bytes.data(), 0, static_cast<uint32_t>(complex_bytes.size()));
+            lazy_order.clear_auth_token().set_status(42);
+            uint64_t s = 0;
+            for (int e = 0; e < 4; e++) {
+                auto sv = lazy_order.cached_encoded_view();
+                s += observe_output(sv.data(), sv.size());
+            }
+            return s;
+        });
+        auto m_fanout4_cached_copy = measure(W, N, [&](int) {
+            lazy_order.wrap(complex_bytes.data(), 0, static_cast<uint32_t>(complex_bytes.size()));
+            lazy_order.clear_auth_token().set_status(42);
+            uint64_t s = 0;
+            for (int e = 0; e < 4; e++) {
+                s += observe_output(out_buf.data(), lazy_order.write_cached_to_buffer(out_buf.data(), out_buf.size()));
+            }
+            return s;
+        });
+        auto m_fanout4_shared = measure(W, N, [&](int) {
+            lazy_order.wrap(complex_bytes.data(), 0, static_cast<uint32_t>(complex_bytes.size()));
+            lazy_order.clear_auth_token().set_status(42);
+            uint64_t s = 0;
+            for (int e = 0; e < 4; e++) {
+                auto sp = lazy_order.shared_encoded_bytes();
+                s += observe_output(sp->data(), sp->size());
+            }
+            return s;
+        });
+        auto m_fanout4_pb_reuse = measure(W / 2, N / 2, [&](int) {
+            LP_CHECK(pb_order.ParseFromArray(complex_bytes.data(), static_cast<int>(complex_bytes.size())));
+            pb_order.clear_auth_token();
+            pb_order.set_status(42);
+            uint64_t s = 0;
+            for (int e = 0; e < 4; e++) {
+                s += observe_output(out_buf.data(), serialize_pb_to_buf(pb_order, out_buf.data(), out_buf.size()));
+            }
+            return s;
+        });
+
+        std::printf("\n==================================================================================================================\n");
+        std::printf("  C++20 MULTI-EGRESS CONTENT-VERSIONED CACHE (Issue #10-5, 12.4KB OrderEnvelope: Redact + 4x Egress Fan-Out)\n");
+        std::printf("==================================================================================================================\n");
+        std::printf("%-42s | %10s | %10s\n", "Stage / Fan-Out Mode", "Latency", "Alloc/op");
+        std::printf("------------------------------------------------------------------------------------------------------------------\n");
+        std::printf("%-42s | %7.1f ns | %8llu B\n", "1. Parse + Redact Only (no encode)", m_parse_only.ns, static_cast<unsigned long long>(m_parse_only.alloc_bytes));
+        std::printf("%-42s | %7.1f ns | %8llu B\n", "2. Parse + Redact + 1st Cached Encode", m_encode_1x.ns, static_cast<unsigned long long>(m_encode_1x.alloc_bytes));
+        std::printf("%-42s | %7.1f ns | %8llu B\n", "3a. Pure Cache Hit (borrowed view)", m_cache_hit_view.ns, static_cast<unsigned long long>(m_cache_hit_view.alloc_bytes));
+        std::printf("%-42s | %7.1f ns | %8llu B\n", "3b. Pure Cache Hit (memcpy to outBuf)", m_cache_hit_copy.ns, static_cast<unsigned long long>(m_cache_hit_copy.alloc_bytes));
+        std::printf("%-42s | %7.1f ns | %8llu B\n", "4a. 4x Egress PB-Reuse (re-encode 4x)", m_fanout4_pb_reuse.ns, static_cast<unsigned long long>(m_fanout4_pb_reuse.alloc_bytes));
+        std::printf("%-42s | %7.1f ns | %8llu B\n", "4b. 4x Egress Lazy Uncached (merge 4x)", m_fanout4_uncached.ns, static_cast<unsigned long long>(m_fanout4_uncached.alloc_bytes));
+        std::printf("%-42s | %7.1f ns | %8llu B\n", "4c. 4x Egress Lazy Cached (memcpy 4x)", m_fanout4_cached_copy.ns, static_cast<unsigned long long>(m_fanout4_cached_copy.alloc_bytes));
+        std::printf("%-42s | %7.1f ns | %8llu B\n", "4d. 4x Egress Lazy Cached (borrowed view)", m_fanout4_cached_view.ns, static_cast<unsigned long long>(m_fanout4_cached_view.alloc_bytes));
+        std::printf("%-42s | %7.1f ns | %8llu B\n", "4e. 4x Egress Lazy Async shared_ptr", m_fanout4_shared.ns, static_cast<unsigned long long>(m_fanout4_shared.alloc_bytes));
+        std::printf("==================================================================================================================\n");
+    }
 
     google::protobuf::ShutdownProtobufLibrary();
     return 0;

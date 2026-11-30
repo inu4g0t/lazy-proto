@@ -25,8 +25,13 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
+ * <b>[Mode 3 — Thread-Safe Immutable Compat | FROZEN / NOT RECOMMENDED]</b>
  * Lazy-Proto generated-style Java classes for {@code OrderEnvelope}, {@code UserProfile}, and {@code LineItem}
  * using **Architecture v3 (Immutable WireBase + External COW Overlay + Merge-on-Read/Serialize)**.
+ *
+ * <p><b>Maintenance status:</b> Frozen. For single-threaded Protobuf {@code Message}/{@code Builder}
+ * compatibility with near-core performance and {@code 0 B/op}, use Mode 2 {@link MutableOrderProto};
+ * for zero-dependency maximum performance, use Mode 1 {@code RawOrderEnvelope}.
  *
  * <p>{@link LazyOrderEnvelope}, {@link LazyUserProfile}, and {@link LazyLineItem} are strictly immutable
  * {@link Message} snapshots. All mutations occur exclusively through their {@code Builder}s into external
@@ -408,7 +413,11 @@ public final class LazyOrderProto {
         @Override public ByteString getEmailBytes() { return UserOps.getEmailBytes(base, overlay); }
         public Message getDefaultInstanceForType() { return EMPTY; }
         @Override public Builder newBuilderForType() { return newBuilder(); }
-        @Override public Builder toBuilder() { return new Builder(base, overlay != null ? overlay.copyMutable() : null); }
+        @Override public Builder toBuilder() {
+            Builder b = new Builder(base, overlay != null ? overlay.copyMutable() : null);
+            b.inheritCachedEncodedFrom(this);
+            return b;
+        }
 
         public static final class Builder
                 extends AbstractLazyBuilder<LazyUserProfile, Builder, UserBase, UserOverlay>
@@ -929,7 +938,11 @@ public final class LazyOrderProto {
         @Override public ByteString getDescriptionBytes() { return LineItemOps.getDescriptionBytes(base, overlay); }
         public Message getDefaultInstanceForType() { return EMPTY; }
         @Override public Builder newBuilderForType() { return newBuilder(); }
-        @Override public Builder toBuilder() { return new Builder(base, overlay != null ? overlay.copyMutable() : null); }
+        @Override public Builder toBuilder() {
+            Builder b = new Builder(base, overlay != null ? overlay.copyMutable() : null);
+            b.inheritCachedEncodedFrom(this);
+            return b;
+        }
 
         public static final class Builder
                 extends AbstractLazyBuilder<LazyLineItem, Builder, LineItemBase, LineItemOverlay>
@@ -2291,7 +2304,11 @@ public final class LazyOrderProto {
 
         public Message getDefaultInstanceForType() { return EMPTY; }
         @Override public Builder newBuilderForType() { return newBuilder(); }
-        @Override public Builder toBuilder() { return new Builder(base, overlay != null ? overlay.copyMutable() : null); }
+        @Override public Builder toBuilder() {
+            Builder b = new Builder(base, overlay != null ? overlay.copyMutable() : null);
+            b.inheritCachedEncodedFrom(this);
+            return b;
+        }
 
         public static final class Builder
                 extends AbstractLazyBuilder<LazyOrderEnvelope, Builder, OrderBase, OrderOverlay>

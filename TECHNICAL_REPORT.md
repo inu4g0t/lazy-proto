@@ -4,14 +4,18 @@
 
 ---
 
-## 1. 分层架构与核心算法创新
+## 1. 三级模式定位与核心算法创新
 
-1. **Lower Level（极简高性能 Input-Bytes Wrapper）**：
-   - **Java `io.lazyproto.core`**（[`WireTape`](src/main/java/io/lazyproto/core/WireTape.java)、[`RawOrderEnvelope`](src/main/java/io/lazyproto/core/RawOrderEnvelope.java)、[`RawWireView`](src/main/java/io/lazyproto/core/RawWireView.java)）与 **C++20**（[`cpp/lazy_proto.hpp`](cpp/lazy_proto.hpp)：`WireView` / `OrderEnvelopeView`）：
-   - 零 `protobuf` 官方接口依赖，本质是对输入字节切片的轻量缓存包装器：单层浅扫描（SWAR Varint 跳过）+ 读写统一缓存 + 自动脏传播 + 4 级拼接序列化（FP0 直通、FP1 原地修补、FP2 连续区间合并、FP3 单遍投机长度回填）。
+> **聚焦特定场景原则**：本项目定位于单线程高吞吐数据面（EventLoop / Thread-per-Core 网关、RPC 代理、路由、脱敏、字段富化、多路扇出），**不试图覆盖全场景通用 Protobuf 需求**。
+
+1. **Mode 1 — Lower Level Core（主推荐，零官方依赖）**：
+   - **Java `io.lazyproto.core`**（[`WireTape`](lazy-proto-core/src/main/java/io/lazyproto/core/WireTape.java)、[`RawOrderEnvelope`](lazy-proto-core/src/main/java/io/lazyproto/core/RawOrderEnvelope.java)、[`RawWireView`](lazy-proto-core/src/main/java/io/lazyproto/core/RawWireView.java)）与 **C++20**（[`cpp/lazy_proto.hpp`](cpp/lazy_proto.hpp)：`WireView` / `OrderEnvelopeView`）：
+   - 零 `protobuf` 官方接口依赖，单线程可变 Input-Bytes Wrapper：单层浅扫描（SWAR Varint 跳过）+ 读写统一缓存 + 自动脏传播 + 4 级拼接序列化（FP0 直通、FP1 原地修补、FP2 连续区间合并、FP3 单遍投机长度回填）。
    - **C++ 定位**：**不追求任何 `google::protobuf::Message` 接口兼容**，直接交付纯 Lower Level。
-2. **Java Intermediate Compatibility Layer（接口兼容中间层）**：
-   - [`io.lazyproto.runtime`](src/main/java/io/lazyproto/runtime) + [`LazyOrderProto`](src/main/java/io/lazyproto/model/LazyOrderProto.java) + [`ProtoDocument`](src/main/java/io/lazyproto/dynamic/ProtoDocument.java)：在底层之上叠加 `ImmutableWireBase` + 外挂 COW `WireOverlay` + `ProtobufCompat`，提供 `Message` / `Builder` / `XxxOrBuilder` 常用读写、构筑与 `build()` 不可变快照适配（主动裁剪 `equals`、`hashCode`、反射 `Descriptor` 与 `UnknownFieldSet`）。
+2. **Mode 2 — Non-Thread-Safe Java Compat（推荐兼容模式：`MutableCompat`）**：
+   - [`AbstractMutableCompatMessage`](lazy-proto-compat/src/main/java/io/lazyproto/runtime/AbstractMutableCompatMessage.java) + [`MutableOrderProto`](lazy-proto-compat/src/main/java/io/lazyproto/model/MutableOrderProto.java)：放弃多线程不可变快照共享，将 `Message` + `Message.Builder` + `OrBuilder` 合一为单层轻量适配器直接包装 `lazy-proto-core`（零锁、零 COW、零 Base/Overlay 拆分，~750 行），性能几乎追平 Mode 1（全非 `String` 场景 **`0 B/op`**）。
+3. **Mode 3 — Thread-Safe Immutable Compat（不推荐 · 已冻结开发 / Frozen）**：
+   - [`AbstractLazyMessage`](lazy-proto-compat/src/main/java/io/lazyproto/runtime/AbstractLazyMessage.java) / `ImmutableWireBase` / `WireOverlay` / `WireMergeEngine` / [`LazyOrderProto`](lazy-proto-compat/src/main/java/io/lazyproto/model/LazyOrderProto.java) / [`ProtoDocument`](lazy-proto-compat/src/main/java/io/lazyproto/dynamic/ProtoDocument.java)：采用不可变底座 + 外挂 COW Overlay 换取多线程只读快照安全，引入 ~6× 代码复杂度与显著重写入分配税。**现已冻结开发**，仅保留为历史对比基线；跨线程异步发送推荐在 Mode 1/Mode 2 出口通过 `copyEncodedBytes()` / `toByteArray()` / C++ `shared_encoded_bytes()` 交接不可变字节。
 
 ---
 
@@ -29,10 +33,16 @@
   - `OffImm` vs `CompatImm`：不可变快照 + `outBuf`；
   - `OffReuseB` vs `CompatReuseB`：线程局部复用 `Builder`（`clear().mergeFrom()` / `reuse()`；`B1` 独立测量 `clear() -> getUserBuilder() + addItemsBuilder()`）；
   - **`RawLower` (`RawOrderEnvelope`)**：Java Lower Level 零兼容税基准（`wrap()` / `initScratch()` + 1-pass `writeToBuffer()`；`B2` 对齐全树 `String` 解码）。
-- **C++ 三生命周期严格区分（均使用对称 `observe_output` 防 DCE/DSE，且用 `LP_CHECK` 确保 `-DNDEBUG` 下不跳过解析与输入生成）**：
+- **C++ 三生命周期严格区分（均使用每轮 `do_not_optimize` + `clobber_memory()` + `sink += r` 与对称 `observe_output` 防 DCE/DSE，并经 `objdump -d` 核验 `-O3` 下全部计时循环未被提炼或消除；且用 `LP_CHECK` 确保 `-DNDEBUG` 下不跳过解析与输入生成）**：
   - **`PB-Fresh` vs `Lazy-Fresh`**：每轮构造全新消息对象 + 分配输出 `std::string`；
   - **`Lazy-WrapAlloc`**：复用外部 `OrderEnvelopeView`（`wrap()`/`init_scratch()`）+ 分配输出 `std::string`；
   - **`PB-Reuse` vs `Lazy-Reuse`**：复用消息对象 + 复用 `out_buf`。
+
+> **基准对比契约（Benchmark Comparison Contract）**：
+> - **生命周期对等**：除显式标明 `Fresh` 与 `Reuse` 的轨道对照外，横向评测（JMH 与 C++ `open_benchmark_main`）统一采用**单线程对象复用 + 预分配输出缓冲复用**口径；
+> - **未知字段保留差异**：官方 PB 与 `lazy-proto` 默认完整保留未知字段 `#50/#51`；QuickBuffers 默认生成代码与 LightProto 会跳过未知字段（`A2b` 与 `O4` 专门采用无未知字段报文以隔离该变量）；
+> - **访问字段集合与对拍口径**：只读基准在各引擎间严格访问**完全相同的字段集合**（含 `O3d` 全引擎读取 `ScopeSpans.schema_url`）并校验一致校验和；读写/序列化基准统一通过官方 `protoc` / `libprotobuf` 解码校验全消息字段等价；
+> - **防优化屏障**：Java 统一由 JMH 1.37 `Blackhole` 消费结果；C++ 每轮迭代显式插入 `clobber_memory()` + `do_not_optimize(r)` 并累加 `sink += r`（避免 `^=` 偶数次抵消及 `-O3` 提炼纯读循环）。
 
 主测试包：12.4 KB 复杂嵌套 `OrderEnvelope`（100 个 `LineItem` + 4 KB `payload` + 2 个未知字段 `#50, #51`）；B3 为 20 个 `LineItem`；B4 为 **8 字节** 3 整数极小包（`order_id=1001, status=1, total_cents=5000`）。
 
@@ -98,15 +108,34 @@
 > 2. **全树构筑、全量读改与极小包（B1–B4）**：当 100% 字段均被访问或改写（无字节区间可复用）时，LightProto 与 QuickBuffers 凭借扁平生成的强类型字段（无 Tape/Overlay 间接层）明显占优（快于 `lazy-proto` Raw `1.3x ~ 2.9x`）；`lazy-proto` Raw 在 B1/B3 仍快于官方 PB `1.27x ~ 1.62x` 且保持 `0 B/op`（B2 仅分配必选的 `15,520 B` `java.lang.String`，与 QuickBuffers/LightProto 完全一致）。
 > 3. **JMH `-prof gc` 实测价值**：在首轮 JMH 剖析中，`-prof gc` 捕获到 `WireTape.scanRange` 与 `ImmutableWireBase.scanRange` 中每次扫描捕获 Lambda 导致的 `16~24 B/op` 隐性分配；将其改为缓存的 `RawRecordSink` 方法引用后，Java `Raw` 在全部 9 个非 `String` 解码场景（含 B3 全树变长改）均回落至严格的 **`0 B/op`**。
 
+#### 3.3.1 线程安全取舍实测：Mode 1 (`Raw`) vs Mode 2 (`MutableCompat`) vs Mode 3 (冻结 `LazyCompat`)
+
+为定量剥离“`Message`/`Builder` 接口兼容税”与“多线程不可变快照税”，我们在同一轮 JMH 1.37 (`-prof gc`) 中同机对比三套 Java 模式（[MutableCompatParityTest.java](lazy-proto-benchmarks/src/test/java/io/lazyproto/MutableCompatParityTest.java) 全量对拍通过）：
+
+| 场景 | Mode 3: 线程安全 `LazyCompat` *(已冻结)* | **Mode 2: 非线程安全 `MutableCompat`** | **Mode 1: 零依赖 `Raw`** | Mode 2 vs Mode 3 | Mode 2 距 Mode 1 |
+| :--- | ---: | ---: | ---: | :---: | :---: |
+| **A1** 只读 3 字段 (12.4 KB) | 586.0 ns / 0 B | **574.0 ns / 0 B** | 587.5 ns / 0 B | **1.02x** | ≈ 0% |
+| **A2** 读 2 + 转发 (FP0) | 627.7 ns / 0 B | **616.4 ns / 0 B** | 617.4 ns / 0 B | **1.02x** | ≈ 0% |
+| **A3** 改 3 同长字段 (FP1) | 721.0 ns / 0 B | **657.4 ns / 0 B** | 656.0 ns / 0 B | **1.10x** | +0.2% |
+| **A4** 改变长字符串 + City (FP2) | 1,074.9 ns / 80 B | **959.0 ns / 0 B** | 894.4 ns / 0 B | **1.12x**（消 80 B） | +7.2% |
+| **A5** 100 项改第 42 项 | 1,253.5 ns / 224 B | **925.4 ns / 0 B** | 852.1 ns / 0 B | **1.35x**（消 224 B） | +8.6% |
+| **A6** 脱敏删 `auth_token` + 转发 | 861.6 ns / 0 B | **732.1 ns / 0 B** | 733.4 ns / 0 B | **1.18x** | ≈ 0% |
+| **B1** 从零构建 10 子项 | 1,038.2 ns / 1,304 B | **602.2 ns / 0 B** | 632.0 ns / 0 B | **1.72x**（消 1.3 KB） | ≈ 0% |
+| **B2** 100% 全树读取 (100 项) | 10,826.4 ns / 21,120 B | **9,148.8 ns / 15,520 B** | 8,717.6 ns / 15,520 B | **1.18x**（消 5.6 KB） | +4.9% |
+| **B3** 100% 全树变长改 (20 项) | 8,332.1 ns / 5,216 B | **2,997.6 ns / 0 B** | 2,928.5 ns / 0 B | **2.78x**（消 5.2 KB） | +2.4% |
+| **B4** 8 字节极小包全读+改 | 61.4 ns / 0 B | **56.1 ns / 0 B** | 54.0 ns / 0 B | **1.09x** | +3.9% |
+
+> **关键结论（冻结 Mode 3 的直接依据）**：放弃线程安全与不可变快照后，Mode 2 `MutableCompat` 在保留 `Message`/`Builder`/`OrBuilder` 常用接口的同时，**全部非 `String` 场景归零分配（`0 B/op`），延迟基本追平 Mode 1 `Raw`（B3 提速 `2.78x`），且代码量缩减 ~6×（~750 行 vs ~4,500 行）**。这证明原 Compat 层的性能与复杂度代价几乎全部源自“强行在懒解析结构上支持多线程不可变快照”，而非 `Message`/`Builder` 接口本身；因此本项目正式将 **Mode 3 降级为不推荐并冻结开发**。
+
 ### 3.4 开放生态标准基准与选择性交叉点扫描（JMH 1.37 `-prof gc`）
 
 为避免“自建 Schema 偏差”，我们在 [proto/open_benchmarks.proto](proto/open_benchmarks.proto) 与 [OpenBenchmarksJmh.java](lazy-proto-benchmarks/src/test/java/io/lazyproto/OpenBenchmarksJmh.java)（4 库语义由 [OpenBenchmarksParityTest.java](lazy-proto-benchmarks/src/test/java/io/lazyproto/OpenBenchmarksParityTest.java) 全量对拍验证）中引入了 4 套社区公认开放基准：
 1. **O1 — `jvm-serializers` 经典 `MediaContent`**（241 B 小包，验证小消息边界）；
 2. **O2 — Apache Pulsar `MessageMetadata`**（489 B，含 10 条 `KeyValue` 属性 — LightProto 自身主打的官方基准场景）；
-3. **O3 — OpenTelemetry `ExportTraceServiceRequest`**（13.4 KB，4 层深嵌套：1 `ResourceSpans` → 2 `ScopeSpans` → 50 `Span` × 6 属性 — 云原生可观测网关/脱敏代理真实负载）；
+3. **O3 — 简化合成 OpenTelemetry 风格（OTel-like）`ExportTraceServiceRequest`**（13.4 KB，4 层深嵌套：1 `ResourceSpans` → 2 `ScopeSpans` → 50 `Span` × 6 属性 — 用于模拟云原生可观测网关/脱敏代理的深嵌套批处理负载；注意该模型为**简化合成 Schema**：`OtelKeyValue.value` 简化为 `string` 而非完整 OTLP `AnyValue` oneof，`OtelSpan.status_code` 简化为 `int32` 而非完整 `Status` 子消息，因此结果仅反映该合成深嵌套模型下的行为，不直接等同于完整 OTLP 线格式基准）；
 4. **O4 — 修改选择性交叉点扫描（Selectivity Sweep）**：在 12.4 KB 无未知字段 `OrderEnvelope` 上精确扫描修改 `1% / 10% / 25% / 50% / 100%` 列表项的延迟曲线。
 
-> 注：O1–O3 中 `lazy-proto` 直接使用**无代码生成的通用 `RawWireView`** 迎战官方 `protoc 3.25.5`、QuickBuffers `1.4` 与 LightProto `0.9.3` 的代码生成类；O4 使用强类型 `RawOrderEnvelope`。此外，O3 实测中 `-prof gc` 还捕获并修复了 `RawWireView.resetLocal()` 误清空重复子视图池 `repSubViews[r]` 的问题，使 O3a–O3c 回落至与 QuickBuffers/LightProto 完全齐平的 `0 B / 64 B`，O3d 堆分配从 `438 KB` 降至与两者逐字节一致的 `37,888 B`。
+> 注：O1–O3 中 `lazy-proto` 直接使用**无代码生成的通用 `RawWireView`** 迎战官方 `protoc 3.25.5`、QuickBuffers `1.4` 与 LightProto `0.9.3` 的代码生成类；O4 使用强类型 `RawOrderEnvelope`。此外，O3 实测中 `-prof gc` 还捕获并修复了 `RawWireView.resetLocal()` 误清空重复子视图池 `repSubViews[r]` 的问题，使 O3a–O3c 回落至与 QuickBuffers/LightProto 完全齐平的 `0 B / 64 B`，O3d（全引擎对齐读取 `ScopeSpans.schema_url` 后）堆分配降至与 QuickBuffers/LightProto 逐字节一致的 `38,048 B`。
 
 | 开放场景 | 负载描述 | Official PB 3.25.5 (`ns / B`) | QuickBuffers 1.4 (`ns / B`) | LightProto 0.9.3 (`ns / B`) | **`lazy-proto` Raw (`ns / B`)** | `Lazy` vs OffPB / QB / LP |
 | :--- | :--- | ---: | ---: | ---: | ---: | :---: |
@@ -116,20 +145,33 @@
 | **O2a** | Apache Pulsar `MessageMetadata` Broker 路由 (489 B) | 541.5 / 2,560 B | 210.9 / 64 B | **160.8 / 64 B** | **164.4 / 64 B** | **3.29x / 1.28x / 0.98x** |
 | **O2b** | Pulsar Broker 盖章 `replicated_from` + 转发 (489 B) | 1,295.2 / 3,088 B | 351.4 / 0 B | 341.9 / 0 B | **217.2 / 0 B** | **5.96x / 1.62x / 1.57x** |
 | **O2c** | Pulsar 全量读取全部 10 条 `KeyValue` 属性 | 540.8 / 2,560 B | **389.9 / 1,344 B** | 421.3 / 1,344 B | 885.6 / 1,344 B | 0.61x / 0.44x / 0.48x |
-| **O3a** | **OpenTelemetry** 按 `service.name` 路由转发 (13.4 KB) | 36,674.9 / 101,585 B | 12,209.5 / 64 B | 10,914.9 / 64 B | **320.6 / 64 B** | **114.39x / 38.08x / 34.04x** |
-| **O3b** | **OpenTelemetry** 注入 Resource 属性 + 转发 (13.4 KB) | 37,062.7 / 103,249 B | 12,734.9 / 0 B | 11,173.4 / 0 B | **488.6 / 0 B** | **75.86x / 26.06x / 22.87x** |
-| **O3c** | **OpenTelemetry** 4 层深嵌套脱敏 1 条 PII Span 属性 | 37,852.0 / 104,145 B | 12,794.9 / 0 B | 10,796.2 / 0 B | **985.1 / 0 B** | **38.42x / 12.99x / 10.96x** |
-| **O3d** | OpenTelemetry 后端全量遍历 50 Spans × 6 属性 | 20,240.9 / 89,936 B | 14,331.0 / 37,888 B | **13,038.3 / 37,888 B** | 29,372.0 / 37,889 B | 0.69x / 0.49x / 0.44x |
+| **O3a** | **OTel-like（简化合成）** 按 `service.name` 路由转发 (13.4 KB) | 36,674.9 / 101,585 B | 12,209.5 / 64 B | 10,914.9 / 64 B | **320.6 / 64 B** | **114.39x / 38.08x / 34.04x** |
+| **O3b** | **OTel-like（简化合成）** 注入 Resource 属性 + 转发 (13.4 KB) | 37,062.7 / 103,249 B | 12,734.9 / 0 B | 11,173.4 / 0 B | **488.6 / 0 B** | **75.86x / 26.06x / 22.87x** |
+| **O3c** | **OTel-like（简化合成）** 4 层深嵌套脱敏 1 条 PII Span 属性 | 37,852.0 / 104,145 B | 12,794.9 / 0 B | 10,796.2 / 0 B | **985.1 / 0 B** | **38.42x / 12.99x / 10.96x** |
+| **O3d** | OTel-like（简化合成）全量遍历 50 Spans × 6 属性 + `schema_url` | 19,330.9 / 89,936 B | 14,584.0 / 38,048 B | **13,666.3 / 38,048 B** | 30,285.1 / 38,049 B | 0.64x / 0.48x / 0.45x |
 | **O4 (1%)** | Selectivity Sweep：改 **1 / 100** 项 + 序列化 | 19,094.5 / 37,904 B | 5,011.9 / 0 B | 3,868.0 / 0 B | **852.0 / 0 B** | **22.41x / 5.88x / 4.54x** |
 | **O4 (10%)** | Selectivity Sweep：改 **10 / 100** 项 + 序列化 | 19,082.3 / 39,488 B | 5,136.5 / 0 B | 3,924.3 / 0 B | **1,604.9 / 0 B** | **11.89x / 3.20x / 2.45x** |
 | **O4 (25%)** | Selectivity Sweep：改 **25 / 100** 项 + 序列化 | 18,547.6 / 42,128 B | 4,888.5 / 0 B | 4,096.6 / 0 B | **2,812.0 / 0 B** | **6.60x / 1.74x / 1.46x** |
 | **O4 (50%)** | Selectivity Sweep：改 **50 / 100** 项 + 序列化 | 19,471.6 / 46,528 B | 5,848.5 / 0 B | **3,900.1 / 0 B** | 4,929.6 / 0 B | **3.95x / 1.19x** / 0.79x |
 | **O4 (100%)** | Selectivity Sweep：改 **100 / 100** 项 + 序列化 | 15,848.7 / 55,328 B | 6,304.7 / 0 B | **3,986.9 / 0 B** | 8,764.2 / 0 B | **1.81x** / 0.72x / 0.45x |
 
-> **定量选型边界（直接由 O1–O4 测得）**：
-> - **消息体量门槛**：在 `241 B` 极小包（O1）上 LightProto 占优；一旦达到 **`~489 B` 含 10 条属性的 Pulsar 元数据（O2b）**，通用无代码生成的 `RawWireView` 已以 `217 ns (0 B)` 反超 LightProto (`1.57x`) 与 QuickBuffers (`1.62x`)。
-> - **深嵌套批处理放大效应（O3）**：在 4 层深嵌套 OpenTelemetry 追踪批次（13.4 KB / 50 Spans）上，因为无需解析其余 49 个 Span 与 299 条属性，通用 `RawWireView` 实现 **`11x–34x` 领先 LightProto、`13x–38x` 领先 QuickBuffers、`38x–114x` 领先官方 PB**。
-> - **修改选择性交叉点（O4）**：当单条消息中修改比例 **`< 40%`** 时，`lazy-proto` 严格快于 LightProto；**`< 65%`** 时快于 QuickBuffers；即使 **100% 列表项全部改写**，仍以 `0 B/op` 领先官方 `protobuf-java` **`1.81x`**。
+> **定量选型趋势（基于上述 O1–O4 测试负载）**：
+> - **消息体量边界**：在 `241 B` 极小包（O1）上 LightProto 占优；而在 `489 B` 含 10 条属性的 Pulsar 元数据写回场景（O2b）中，通用无代码生成的 `RawWireView` 已以 `217 ns (0 B)` 反超 LightProto (`1.57x`) 与 QuickBuffers (`1.62x`)。
+> - **深嵌套批处理放大效应（简化合成 OTel-like O3）**：在该 4 层深嵌套合成追踪批次（13.4 KB / 50 Spans）上，因为无需解析其余 49 个 Span 与 299 条属性，通用 `RawWireView` 实现 **`11x–34x` 领先 LightProto、`13x–38x` 领先 QuickBuffers、`38x–114x` 领先官方 PB**（但在全量读取 O3d 下弱于三者，需按访问稀疏度取舍）。
+> - **修改选择性趋势（O4）**：在 `OrderEnvelope`（12.4 KB / 100 项）的 5 个采样点（`1%/10%/25%/50%/100%`）上，`lazy-proto` 在低至中等修改比例（采样点 `≤ 25%` 领先 LightProto、`≤ 50%` 领先 QuickBuffers；线性插值趋势分别约在 `~40%` 与 `~65%` 附近交叉，具体交叉点随消息体积、字段分布与嵌套深度变化）保持显著优势；即使 100% 列表项全部改写，仍以 `0 B/op` 领先官方 `protobuf-java` **`1.81x`**。
+
+### 3.5 Java 多路扇出内容版本化输出缓存基准（O5, JMH 1.37 `-prof gc`）
+
+针对网关多路广播场景（12.4 KB `OrderEnvelope`，1 次脱敏删除 `auth_token` → 4 个下游并发/连续写出），[OpenBenchmarksJmh.java](lazy-proto-benchmarks/src/test/java/io/lazyproto/OpenBenchmarksJmh.java) 实测结果如下：
+
+| 场景 / 模式 | 操作语义 | 延迟 (`ns/op`) | 堆分配 (`B/op`) | 说明 |
+| :--- | :--- | ---: | ---: | :--- |
+| **`o5_cacheHit_lazyCompatByteString`** | 不可变快照 `encodedByteString()` 纯缓存命中 | **1.36** | **0 B** | 线程安全 `EncodedOutputCell` 直接返回缓存 `ByteString` |
+| **`o5_cacheHit_lazyRawView`** | `RawOrderEnvelope.cachedEncodedView()` 纯缓存命中 | **1.52** | **0 B** | 同 `contentVersion()` 零拷贝借用切片 |
+| **`o5_fanout4_lightProto`** | LightProto 解析 + 脱敏 + 4 次序列化写出 | 8,118.3 | 0 B | 每次写出重复遍历并序列化全部子项 |
+| **`o5_fanout4_lazyRawUncached`** | `RawOrderEnvelope` 解析 + 脱敏 + 4 次 `writeToBuffer` | 1,291.0 | 0 B | 未启用缓存，重复执行 4 次拼接拷贝 |
+| **`o5_fanout4_lazyRawCachedView`** | `RawOrderEnvelope` 解析 + 脱敏 + 4 次 `cachedEncodedView()` | **731.4** | **0 B** | **单次编码 4 路复用：快于 LightProto `11.10x`、快于未缓存 `1.77x`** |
+| **`o5_fanout4_lazyCompatSnapshot`** | `LazyOrderEnvelope` 不可变快照 + 4 次 `encodedByteString()` | **1,951.1** | 16,000 B | 异步/多线程安全快照，单次编码共享 4 路（仍快于 LightProto `4.16x`） |
 
 ---
 
@@ -137,22 +179,22 @@
 
 | 场景 | 工作负载描述 | PB-Fresh (`ns`) | PB-Reuse (`ns`) | HandEager (`ns`) | **Lazy-Fresh (`ns`)** | **Lazy-WrapAlloc (`ns`)** | **Lazy-Reuse (`ns`)** | `vs PB-Fresh` | `vs PB-Reuse` | PB-Reuse 分配 | **Lazy-Reuse 分配** |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **A1** | 只读 3 字段 (12.4 KB) | 13,306.6 | 5,179.6 | 5,243.7 | **352.8** | **344.8** | **344.8** | **37.72x** | **15.02x** | 214 B | **0 B** |
-| **A2** | 读 2 + 转发 (FP0) | 16,115.8 | 8,551.6 | 6,243.3 | **521.0** | **508.8** | **403.0** | **30.93x** | **21.22x** | 214 B | **0 B** |
-| **A3** | 3 同长/定长字段 (FP1) | 16,170.7 | 8,569.1 | 6,173.7 | **551.1** | **538.2** | **437.7** | **29.34x** | **19.58x** | 214 B | **0 B** |
-| **A4** | 变长字符串 + City (FP2) | 16,483.8 | 8,646.9 | 6,219.2 | **645.3** | **630.7** | **520.5** | **25.54x** | **16.61x** | 244 B | **0 B** |
-| **A5** | 100 项改第 42 项 | 16,301.8 | 8,500.7 | 6,205.1 | **738.7** | **718.6** | **526.7** | **22.07x** | **16.14x** | 235 B | **0 B** |
-| **A6** | 脱敏删 1 字段 + 转发 | 16,181.1 | 8,508.7 | 6,278.4 | **598.5** | **586.1** | **481.8** | **27.04x** | **17.66x** | 214 B | **0 B** |
-| **B1** | 从零构建 (10 子项) | 1,088.5 | 707.6 | 248.4 | **474.3** | **345.2** | **287.0** | **2.29x** | **2.47x** | 156 B | **0 B** |
-| **B2** | 100% 全树读取 (100 项) | 13,216.9 | 5,363.4 | 5,215.0 | **1,271.9** | **1,263.4** | **1,263.4** | **10.39x** | **4.25x** | 214 B | **0 B** |
-| **B3** | 100% 全树变长改 (20 项) | 4,403.9 | 2,349.1 | 1,582.7 | **1,792.8** | **1,576.1** | **1,379.6** | **2.46x** | **1.70x** | 889 B | **0 B** |
-| **B4** | 8 字节全读+全变长改 | 52.1 | 43.7 | 38.9 | **54.2** | **48.2** | **38.1** | **0.96x** | **1.15x** | 0 B | **0 B** |
+| **A1** | 只读 3 字段 (12.4 KB) | 13,121.5 | 5,105.1 | 5,367.6 | **378.5** | **343.7** | **343.7** | **34.67x** | **14.85x** | 214 B | **0 B** |
+| **A2** | 读 2 + 转发 (FP0) | 16,090.4 | 8,408.0 | 6,480.6 | **505.3** | **492.6** | **402.7** | **31.84x** | **20.88x** | 214 B | **0 B** |
+| **A3** | 3 同长/定长字段 (FP1) | 16,094.4 | 8,436.3 | 6,663.0 | **522.4** | **510.3** | **428.8** | **30.81x** | **19.68x** | 214 B | **0 B** |
+| **A4** | 变长字符串 + City (FP2) | 16,633.5 | 8,884.9 | 6,760.9 | **661.8** | **698.9** | **561.2** | **25.14x** | **15.83x** | 244 B | **0 B** |
+| **A5** | 100 项改第 42 项 | 16,525.3 | 8,424.0 | 6,737.2 | **706.6** | **671.6** | **538.7** | **23.39x** | **15.64x** | 235 B | **0 B** |
+| **A6** | 脱敏删 1 字段 + 转发 | 16,142.8 | 8,465.5 | 6,539.6 | **584.3** | **588.0** | **485.2** | **27.63x** | **17.45x** | 214 B | **0 B** |
+| **B1** | 从零构建 (10 子项) | 1,075.2 | 697.0 | 267.6 | **498.9** | **366.5** | **310.9** | **2.16x** | **2.24x** | 156 B | **0 B** |
+| **B2** | 100% 全树读取 (100 项) | 13,391.9 | 5,255.4 | 5,536.8 | **1,954.4** | **1,935.0** | **1,935.0** | **6.85x** | **2.72x** | 214 B | **0 B** |
+| **B3** | 100% 全树变长改 (20 项) | 4,322.5 | 2,346.2 | 1,752.7 | **1,868.9** | **1,560.7** | **1,424.9** | **2.31x** | **1.65x** | 889 B | **0 B** |
+| **B4** | 8 字节全读+全变长改 | 50.2 | 42.4 | 27.5 | **61.5** | **47.8** | **42.1** | **0.82x** | **1.01x** | 0 B | **0 B** |
 
-> 注：C++ `Lazy-Fresh` 在只读场景（A1、B2）与 8 字节小包（B4）上均为 **`0 B/op`**（其余场景仅分配输出 `std::string`）；`Lazy-Reuse` 在 **全部 10 个场景中均为严格的 `0 B/op`**。
+> 注：C++ `Lazy-Fresh` 在只读场景（A1、B2）与 8 字节小包（B4）上均为 **`0 B/op`**（其余场景仅分配输出 `std::string`）；`Lazy-Reuse` 在 **全部 10 个场景中均为严格的 `0 B/op`**。上述数据均在启用每轮 `do_not_optimize` + `clobber_memory()` + `sink += r` 屏障下重测。
 
 ### 4.1 C++20 横向对比与开放生态标准基准（`PB-Reuse` vs `PB-Arena` vs Mapbox `protozero v1.8.2` vs `lazy-proto`）
 
-为在 C++ 侧同样覆盖真实开放 Schema 与社区极致零拷贝流式竞品，我们在 [open_benchmark_main.cpp](cpp/bench/open_benchmark_main.cpp) 中以对称 `observe_output` 防 DCE/DSE 与全局 `operator new` 堆分配统计，对以下 4 套 C++ 引擎完成全量语义对拍与基准评测：
+为在 C++ 侧同样覆盖真实开放 Schema 与社区极致零拷贝流式竞品，我们在 [open_benchmark_main.cpp](cpp/bench/open_benchmark_main.cpp) 中以每轮 `do_not_optimize` + `clobber_memory()` + `sink += r` 屏障、对称 `observe_output` 防 DCE/DSE 与全局 `operator new` 堆分配统计（并经 `objdump -d` 核验 `-O3` 下全部 77 个计时函数均保留完整循环体），对以下 4 套 C++ 引擎完成全量语义对拍与基准评测：
 - **`PB-Reuse`**（`libprotobuf 3.21.12` 复用对象 + `SerializeToArray`）；
 - **`PB-Arena`**（`libprotobuf 3.21.12` + 预分配 512 KB 内存块的 `google::protobuf::Arena` + `SerializeToArray`）；
 - **`protozero v1.8.2`**（Mapbox 头文件零拷贝流式读写器 `pbf_reader` + `fixed_size_buffer_adaptor`；**手写最优实现**：A1/A2/O1a/O2a/O3a 采用提前终止流扫描，A3–A6/O1c/O2b/O3b/O3c/O4 对未修改子消息直接通过 `get_view()` + `add_bytes()` 原始拷贝，全程 `0 B/op`）；
@@ -162,39 +204,53 @@
 
 | 场景 | 工作负载描述 | `PB-Reuse` (`ns / B`) | `PB-Arena` (`ns / B`) | `protozero v1.8.2` (`ns / B`) | **`lazy-proto` C++20 (`ns / B`)** | `Lazy` vs Reuse / Arena / PZ |
 | :--- | :--- | ---: | ---: | ---: | ---: | :---: |
-| **A1** | 只读 3 字段 (12.4 KB，无序列化) | 5,300.1 / 214 B | 8,246.4 / 9,830 B | **21.1 / 0 B** | 348.7 / 0 B | **15.20x / 23.65x** / 0.06x |
-| **A2** | 读 2 字段 + 原样转发 (FP0) | 8,395.4 / 214 B | 11,369.7 / 9,830 B | **89.7 / 0 B** | 410.0 / 0 B | **20.48x / 27.73x** / 0.22x |
-| **A3** | 改 3 个定长/同长字段 (FP1) | 8,462.7 / 214 B | 11,352.8 / 9,830 B | 1,126.0 / 0 B | **435.2 / 0 B** | **19.44x / 26.08x / 2.59x** |
-| **A4** | 改变长字符串 + City (FP2) | 8,698.5 / 244 B | 11,549.9 / 9,860 B | 1,125.3 / 0 B | **554.8 / 0 B** | **15.68x / 20.82x / 2.03x** |
-| **A5** | 100 项列表改第 42 项 | 8,555.7 / 235 B | 11,626.3 / 9,851 B | 1,051.8 / 0 B | **591.4 / 0 B** | **14.47x / 19.66x / 1.78x** |
-| **A6** | 脱敏删 `auth_token` + 转发 | 8,596.0 / 214 B | 11,644.1 / 9,830 B | 980.9 / 0 B | **475.2 / 0 B** | **18.09x / 24.50x / 2.06x** |
-| **B2** | 100% 全树读取 (100 子项) | 5,448.0 / 214 B | 8,504.7 / 9,830 B | 4,522.4 / 0 B | **1,902.1 / 0 B** | **2.86x / 4.47x / 2.38x** |
+| **A1** | 只读 3 字段 (12.4 KB，无序列化) | 8,013.1 / 214 B | 12,879.9 / 9,830 B | **36.5 / 0 B** | 551.8 / 0 B | **14.52x / 23.34x** / 0.07x |
+| **A2** | 读 2 字段 + 原样转发 (FP0) | 13,106.1 / 214 B | 13,777.8 / 9,830 B | **103.4 / 0 B** | 446.2 / 0 B | **29.37x / 30.88x** / 0.23x |
+| **A3** | 改 3 个定长/同长字段 (FP1) | 8,666.8 / 214 B | 11,961.3 / 9,830 B | 1,111.6 / 0 B | **441.6 / 0 B** | **19.63x / 27.09x / 2.52x** |
+| **A4** | 改变长字符串 + City (FP2) | 8,394.8 / 244 B | 11,375.7 / 9,860 B | 1,101.8 / 0 B | **644.3 / 0 B** | **13.03x / 17.66x / 1.71x** |
+| **A5** | 100 项列表改第 42 项 | 8,298.4 / 235 B | 11,321.0 / 9,851 B | 1,043.6 / 0 B | **584.3 / 0 B** | **14.20x / 19.38x / 1.79x** |
+| **A6** | 脱敏删 `auth_token` + 转发 | 8,262.1 / 214 B | 11,354.9 / 9,830 B | 938.2 / 0 B | **498.7 / 0 B** | **16.57x / 22.77x / 1.88x** |
+| **B2** | 100% 全树读取 (100 子项) | 5,136.3 / 214 B | 8,306.0 / 9,830 B | 3,104.3 / 0 B | **1,964.4 / 0 B** | **2.61x / 4.23x / 1.58x** |
 
-#### 表 4.1b：C++20 开放生态标准基准（O1 `MediaContent` / O2 Pulsar / O3 OpenTelemetry / O4 Selectivity Sweep）
+#### 表 4.1b：C++20 开放生态标准基准（O1 `MediaContent` / O2 Pulsar / O3 简化合成 OTel-like / O4 Selectivity Sweep）
 
 | 开放场景 | 负载描述 | `PB-Reuse` (`ns / B`) | `PB-Arena` (`ns / B`) | `protozero v1.8.2` (`ns / B`) | **`lazy-proto` C++20 (`ns / B`)** | `Lazy` vs Reuse / Arena / PZ |
 | :--- | :--- | ---: | ---: | ---: | ---: | :---: |
-| **O1a** | `MediaContent` 局部读 (241 B) | 315.5 / 383 B | 355.9 / 105 B | **39.7 / 0 B** | 94.2 / 0 B | **3.35x / 3.78x** / 0.42x |
-| **O1b** | `MediaContent` 全量读 (241 B) | 325.9 / 383 B | 373.8 / 105 B | **179.3 / 0 B** | 234.3 / 0 B | **1.39x / 1.60x** / 0.77x |
-| **O1c** | `MediaContent` 改 `title` + 序列化 | 495.1 / 447 B | 561.4 / 169 B | **118.8 / 0 B** | 141.9 / 0 B | **3.49x / 3.96x** / 0.84x |
-| **O2a** | Apache Pulsar Broker 路由 (489 B) | 482.0 / 0 B | 730.2 / 280 B | **38.8 / 0 B** | 144.7 / 0 B | **3.33x / 5.05x** / 0.27x |
-| **O2b** | Pulsar Broker 盖章 + 转发 (489 B) | 806.3 / 0 B | 1,057.8 / 280 B | 193.2 / 0 B | **165.2 / 0 B** | **4.88x / 6.40x / 1.17x** |
-| **O2c** | Pulsar 全量读 10 条属性 (489 B) | 483.8 / 0 B | 763.8 / 280 B | **219.8 / 0 B** | 508.4 / 0 B | 0.95x / **1.50x** / 0.43x |
-| **O3a** | **OpenTelemetry** 路由转发 (13.4 KB) | 26,750.7 / 1,074 B | 34,951.2 / 6,581 B | **118.6 / 0 B** | 219.4 / 0 B | **121.91x / 159.28x** / 0.54x |
-| **O3b** | **OpenTelemetry** 注入 Resource 属性 | 26,855.7 / 1,114 B | 35,291.8 / 6,621 B | **339.3 / 0 B** | 388.2 / 0 B | **69.18x / 90.91x** / 0.87x |
-| **O3c** | **OpenTelemetry** 4 层深嵌套脱敏 PII | 26,852.5 / 1,074 B | 35,281.8 / 6,581 B | 772.5 / 0 B | **700.1 / 0 B** | **38.35x / 50.39x / 1.10x** |
-| **O3d** | OpenTelemetry 全量遍历 50 Spans × 6 | 16,961.2 / 1,074 B | 25,648.4 / 6,581 B | **9,805.7 / 0 B** | 14,108.1 / 0 B | **1.20x / 1.82x** / 0.70x |
-| **O4 (1%)** | Selectivity Sweep：改 **1 / 100** 项 | 8,540.8 / 169 B | 12,759.5 / 9,737 B | 993.0 / 0 B | **575.3 / 0 B** | **14.85x / 22.18x / 1.73x** |
-| **O4 (10%)** | Selectivity Sweep：改 **10 / 100** 项 | 8,633.3 / 331 B | 12,780.8 / 9,899 B | 1,376.3 / 0 B | **1,076.1 / 0 B** | **8.02x / 11.88x / 1.28x** |
-| **O4 (25%)** | Selectivity Sweep：改 **25 / 100** 项 | 8,945.2 / 601 B | 13,082.8 / 10,169 B | 2,010.0 / 0 B | **1,880.9 / 0 B** | **4.76x / 6.96x / 1.07x** |
-| **O4 (50%)** | Selectivity Sweep：改 **50 / 100** 项 | 9,221.0 / 1,051 B | 13,369.2 / 10,619 B | **3,054.5 / 0 B** | 3,202.3 / 0 B | **2.88x / 4.17x** / 0.95x |
-| **O4 (100%)** | Selectivity Sweep：改 **100 / 100** 项 | 10,046.6 / 1,951 B | 14,053.1 / 11,519 B | **5,148.4 / 0 B** | 5,880.7 / 0 B | **1.71x / 2.39x** / 0.88x |
+| **O1a** | `MediaContent` 局部读 (241 B) | 314.2 / 383 B | 349.0 / 105 B | **50.1 / 0 B** | 94.6 / 0 B | **3.32x / 3.69x** / 0.53x |
+| **O1b** | `MediaContent` 全量读 (241 B) | 322.6 / 383 B | 358.4 / 105 B | **196.2 / 0 B** | 243.5 / 0 B | **1.32x / 1.47x** / 0.81x |
+| **O1c** | `MediaContent` 改 `title` + 序列化 | 490.9 / 447 B | 521.8 / 169 B | **124.2 / 0 B** | 133.8 / 0 B | **3.67x / 3.90x** / 0.93x |
+| **O2a** | Apache Pulsar Broker 路由 (489 B) | 482.2 / 0 B | 716.6 / 280 B | **37.1 / 0 B** | 119.9 / 0 B | **4.02x / 5.98x** / 0.31x |
+| **O2b** | Pulsar Broker 盖章 + 转发 (489 B) | 806.7 / 0 B | 1,049.6 / 280 B | 184.6 / 0 B | **164.8 / 0 B** | **4.90x / 6.37x / 1.12x** |
+| **O2c** | Pulsar 全量读 10 条属性 (489 B) | 501.3 / 0 B | 735.5 / 280 B | **223.4 / 0 B** | 447.5 / 0 B | **1.12x / 1.64x** / 0.50x |
+| **O3a** | **OTel-like（简化合成）** 路由转发 (13.4 KB) | 26,402.0 / 1,074 B | 35,394.3 / 6,581 B | **116.4 / 0 B** | 235.7 / 0 B | **112.01x / 150.16x** / 0.49x |
+| **O3b** | **OTel-like（简化合成）** 注入 Resource 属性 | 26,921.1 / 1,114 B | 35,657.8 / 6,621 B | **331.6 / 0 B** | 406.7 / 0 B | **66.20x / 87.68x** / 0.82x |
+| **O3c** | **OTel-like（简化合成）** 4 层深嵌套脱敏 PII | 26,760.3 / 1,074 B | 35,627.3 / 6,581 B | 768.5 / 0 B | **737.7 / 0 B** | **36.27x / 48.29x / 1.04x** |
+| **O3d** | OTel-like（简化合成）全量遍历 50 Spans × 6 + `schema_url` | 16,840.7 / 1,074 B | 25,700.5 / 6,581 B | **7,763.2 / 0 B** | 15,148.0 / 0 B | **1.11x / 1.70x** / 0.51x |
+| **O4 (1%)** | Selectivity Sweep：改 **1 / 100** 项 | 8,387.0 / 169 B | 11,376.2 / 9,737 B | 965.1 / 0 B | **560.8 / 0 B** | **14.95x / 20.28x / 1.72x** |
+| **O4 (10%)** | Selectivity Sweep：改 **10 / 100** 项 | 8,493.5 / 331 B | 11,507.2 / 9,899 B | 1,369.7 / 0 B | **1,022.0 / 0 B** | **8.31x / 11.26x / 1.34x** |
+| **O4 (25%)** | Selectivity Sweep：改 **25 / 100** 项 | 8,872.4 / 601 B | 11,807.1 / 10,169 B | 2,011.4 / 0 B | **1,826.2 / 0 B** | **4.86x / 6.47x / 1.10x** |
+| **O4 (50%)** | Selectivity Sweep：改 **50 / 100** 项 | 9,058.9 / 1,051 B | 11,985.2 / 10,619 B | **3,065.7 / 0 B** | 3,090.9 / 0 B | **2.93x / 3.88x** / 0.99x |
+| **O4 (100%)** | Selectivity Sweep：改 **100 / 100** 项 | 9,828.6 / 1,951 B | 12,688.3 / 11,519 B | **5,192.9 / 0 B** | 5,608.6 / 0 B | **1.75x / 2.26x** / 0.93x |
+
+#### 表 4.1c：C++20 多路扇出内容版本化输出缓存（12.4 KB `OrderEnvelope`：1× 脱敏 + 4× 下游扇出）
+
+| 阶段 / 扇出模式 | 延迟 (`ns/op`) | 堆分配 (`B/op`) | 说明 |
+| :--- | ---: | ---: | :--- |
+| **1. Parse + Redact Only（不编码）** | 327.1 | 0 B | 基线拆解：浅扫描 + 标记 `auth_token` 删除 |
+| **2. Parse + Redact + 1st Cached Encode** | 606.4 | 0 B | 首次调用 `cached_encoded_view()` 写入可复用内部缓冲 |
+| **3a. Pure Cache Hit（借用 `string_view`）** | **0.6** | **0 B** | 同 `content_version()` O(1) 零拷贝命中 |
+| **3b. Pure Cache Hit（`memcpy` 至目标缓冲）** | **77.8** | **0 B** | `write_cached_to_buffer()` 仅执行 12.4 KB 顺序 `memcpy` |
+| **4a. 4× Egress `PB-Reuse`（重编码 4 次）** | 18,130.0 | 214 B | 4 次重复执行 `SerializeToArray` |
+| **4b. 4× Egress Lazy Uncached（`merge_to` 4 次）** | 1,078.2 | 0 B | 未启用缓存，重复执行 4 次区间拼接 |
+| **4c. 4× Egress Lazy Cached（`memcpy` 4 次）** | **848.7** | **0 B** | 单次拼接 + 4 次目标缓冲写出（快于 `PB-Reuse` `21.36x`） |
+| **4d. 4× Egress Lazy Cached（借用 `string_view` 4 次）** | **515.5** | **0 B** | **同步多路零拷贝扇出：快于 `PB-Reuse` `35.17x`、快于未缓存 `2.09x`** |
+| **4e. 4× Egress Lazy Async `shared_ptr<const string>`** | **709.1** | 12,432 B | **异步安全快照**：1 次堆拷贝共享 4 路（快于 `PB-Reuse` `25.57x`） |
 
 > **C++20 架构对决洞察**：
-> 1. **`lazy-proto` vs `libprotobuf` (`PB-Reuse` & `PB-Arena`)**：在 O1–O4 与 A1–A6/B2 几乎全线大胜（OpenTelemetry O3a–O3c 达 **`38x–122x` vs Reuse、`50x–159x` vs Arena**；即使在 O3d 全量遍历与 O4 100% 全改下依然领先 `1.20x–1.71x` 且全程 `0 B/op`）。注：在 `libprotobuf 3.21` 中，长于 SSO 的 `std::string` 仍会从系统堆分配，因此每轮重置 `PB-Arena` 反而慢于保留字符串容量的 `PB-Reuse`。
+> 1. **`lazy-proto` vs `libprotobuf` (`PB-Reuse` & `PB-Arena`)**：在 O1–O4 与 A1–A6/B2 全部 22 项场景均显著领先（简化合成 OTel-like O3a–O3c 达 **`36x–112x` vs Reuse、`48x–150x` vs Arena**；即使在对齐读取 `ScopeSpans.schema_url` 的 O3d 全量遍历与 O4 100% 全改下依然领先 `1.11x–1.75x` 且全程 `0 B/op`）。注：在 `libprotobuf 3.21` 中，长于 SSO 的 `std::string` 仍会从系统堆分配，因此每轮重置 `PB-Arena` 反而慢于保留字符串容量的 `PB-Reuse`。
 > 2. **`lazy-proto` vs Mapbox `protozero v1.8.2`**：
->    - **前部提前退出只读（A1/A2/O1a/O2a/O3a）**：手写 `protozero` 流扫描可在读到前几个字段后立刻 `break`（`21–119 ns`），但前提是放弃 Protobuf“后出现重复 Tag 覆盖前者（last-one-wins）”语义且仅支持单遍顺序访问；`lazy-proto` 扫描顶层至 EOF 以保证严格 Protobuf 语义与任意随机读写。
->    - **局部修改 + 拼接写回（A3–A6、O2b、O3c、O4 ≤40%）与全树读取（B2）**：即便 `protozero` 手写了数十行嵌套流式重写器并直接 `get_view()` 透传未修改子消息，它仍必须逐个 Tag 驱动 `pbf_writer` 写入；`lazy-proto` 凭借 FP1 原地修补与 FP2 连续区间整段 `memcpy`，在 **A3–A6 上反超 `protozero` `1.78x–2.59x`**、在 **B2 上反超 `2.38x`**、在 **O2b Pulsar 盖章（489 B）与 O3c 4 层 OTel PII 脱敏上反超 `1.10x–1.17x`**，且调用方仅需 1 行链式随机读写 API 而非数十行状态机样板代码。
+>    - **前部提前退出只读（A1/A2/O1a/O2a/O3a）**：手写 `protozero` 流扫描可在读到前几个字段后立刻 `break`（`37–116 ns`），但前提是放弃 Protobuf“后出现重复 Tag 覆盖前者（last-one-wins）”语义且仅支持单遍顺序访问；`lazy-proto` 扫描顶层至 EOF 以保证严格 Protobuf 语义与任意随机读写。
+>    - **局部修改 + 拼接写回（A3–A6、O2b、O3c、O4 ≤25% 采样点）与全树读取（B2）**：即便 `protozero` 手写了数十行嵌套流式重写器并直接 `get_view()` 透传未修改子消息，它仍必须逐个 Tag 驱动 `pbf_writer` 写入；`lazy-proto` 凭借 FP1 原地修补与 FP2 连续区间整段 `memcpy`，在 **A3–A6 上反超 `protozero` `1.71x–2.52x`**、在 **B2 上反超 `1.58x`**、在 **O2b Pulsar 盖章（489 B）与 O3c 4 层合成 OTel-like PII 脱敏上反超 `1.04x–1.12x`**，且调用方仅需 1 行链式随机读写 API 而非数十行状态机样板代码。
 
 ---
 
@@ -209,44 +265,41 @@
 | **未知字段保留** | 自动保留（`UnknownFieldSet`） | **默认丢弃**（`skipField`） | **丢弃**（`skipUnknownField`） | 手动在 `default:` 分支透传 | **自动完整保留**（未修改字节区间原样拼接） |
 | **代码生成与生态** | 成熟 `protoc`（全量 Protobuf 特性） | 成熟 `protoc-gen-quickbuf`（含 JSON） | 成熟 Maven 插件（含 gRPC Stub） | 纯头文件，**无代码生成**（手写 `switch` 状态机） | **尚无 `protoc` 插件**（`RawWireView`/`WireView` 通用免生成；强类型模型手写） |
 | **运行时依赖** | `protobuf-java` / `libprotobuf` | `quickbuf-runtime`（极轻量） | **强依赖 Netty `netty-buffer`**（+ `sun.misc.Unsafe`） | 纯头文件（零依赖） | **零依赖**（`lazy-proto-core` & C++20）；Compat 依赖 `protobuf-java` |
-| **线程安全模型** | 不可变快照（Java） | 单线程可变复用 | 单线程可变复用 | 单线程游标 | **单线程复用**（Core/C++）；**不可变快照**（Java Compat） |
+| **线程安全模型** | 不可变快照（Java） | 单线程可变复用 | 单线程可变复用 | 单线程游标 | **单线程复用**（Mode 1 Core/C++ & Mode 2 `MutableCompat`）；Mode 3 不可变快照 *(已冻结)* |
 
 ### 5.2 `lazy-proto` 的核心优势（Pros）
 
-1. **稀疏读、路由透传、脱敏与局部修改（修改比例 `< 40%`）断层领先**：
-   - **Java**：在 `OrderEnvelope` A1–A6 上领先 **LightProto `4.2x–6.3x`**、领先 **QuickBuffers `5.1x–7.8x`**、领先官方 PB **`9.9x–29x`**；在 4 层深嵌套 OpenTelemetry 追踪批次（13.4 KB / 50 Spans）上进一步放大至 **`11x–34x` vs LightProto、`13x–38x` vs QuickBuffers、`38x–114x` vs 官方 PB**。
-   - **C++20**：在网关/代理场景领先 **`libprotobuf` Reuse/Arena `15x–159x`**；即便对比手写零拷贝透传的 **`protozero`**，凭借 FP1 原地修补与 FP2 连续区间单次 `memcpy` 拼接，仍在 **A3–A6 领先 `1.78x–2.59x`**、**B2 领先 `2.38x`**、**O2b Pulsar 盖章（489 B）与 O3c 4 层 OTel 脱敏领先 `1.10x–1.17x`**。
-2. **随机读写与链式修改 API，无流式状态机样板税**：对比 `protozero` 需手写 35 行嵌套 `while (r.next())` + RAII `PzWriter` 才能修改 4 层深嵌套的 OpenTelemetry PII 属性，`lazy-proto` 仅需 **1 行链式调用**且运行更快。
+1. **稀疏读、路由透传、脱敏、局部修改与多路扇出断层领先**：
+   - **Java**：在 `OrderEnvelope` A1–A6 上领先 **LightProto `4.2x–6.3x`**、领先 **QuickBuffers `5.1x–7.8x`**、领先官方 PB **`9.9x–29x`**；在简化合成 4 层深嵌套 OTel-like 批次（13.4 KB / 50 Spans）上进一步放大至 **`11x–34x` vs LightProto、`13x–38x` vs QuickBuffers、`38x–114x` vs 官方 PB**；启用内容版本化输出缓存后，4 路下游扇出（O5）领先 LightProto **`11.1x`**（`731 ns / 0 B`）。
+   - **C++20**：在网关/代理场景领先 **`libprotobuf` Reuse/Arena `13x–150x`**；即便对比手写零拷贝透传的 **`protozero`**，凭借 FP1 原地修补与 FP2 连续区间单次 `memcpy` 拼接，仍在 **A3–A6 领先 `1.71x–2.52x`**、**B2 领先 `1.58x`**、**O2b Pulsar 盖章（489 B）与 O3c 4 层合成 OTel-like 脱敏领先 `1.04x–1.12x`**；启用内容版本化缓存后，4 路扇出同步零拷贝达 **`515.5 ns (0 B)`（领先 `PB-Reuse` `35.17x`）**，异步 `shared_ptr` 快照达 **`709.1 ns`（领先 `PB-Reuse` `25.57x`）**。
+2. **随机读写与链式修改 API，无流式状态机样板税**：对比 `protozero` 需手写 35 行嵌套 `while (r.next())` + RAII `PzWriter` 才能修改 4 层深嵌套的合成 OTel-like PII 属性，`lazy-proto` 仅需 **1 行链式调用**且运行更快。
 3. **默认前向兼容（未知字段与分段子消息保留）**：API 网关、代理与消息队列**不能静默丢弃新版客户端的未知字段**；QuickBuffers（默认）与 LightProto 均会丢弃未知字段，而 `lazy-proto` 以零额外开销天然原样透传。
 4. **核心零第三方依赖且无 `Unsafe` 反射风险**：`lazy-proto-core` 与 C++20 头文件无任何外部依赖（不绑定 Netty，也不依赖 JDK 24+ JEP 498 告警的 `sun.misc.Unsafe` `String` 内部字段反射）。
-5. **渐进式 Java 兼容迁移路径**：`lazy-proto-compat` 提供 `Message`/`Builder`/`OrBuilder` 兼容层与线程安全不可变快照，便于存量服务平滑迁移；热点链路可下沉至零依赖 `lazy-proto-core`。
+5. **零分配 Java 兼容迁移路径（Mode 2 `MutableCompat`）**：提供单线程无锁 `Message`/`Builder`/`OrBuilder` 兼容模式（`0 B/op`，性能基本追平 Mode 1 `Raw`），便于存量服务平滑迁移；异步跨线程发送只需在出口边界传递不可变编码字节（`copyEncodedBytes()` / `toByteArray()` / C++ `shared_encoded_bytes()`）。
 
 ### 5.3 `lazy-proto` 的局限与取舍（Cons）
 
-1. **全树读写、从零构筑与极小包（Java B1–B4、O1、O3d）不占优**：当几乎 100% 字段均被访问/改写，或消息极小（`< 300 B`，如 241 B `MediaContent`）时，无未触及字节区间可供拼接，**LightProto 0.9.3** 与 **QuickBuffers 1.4** 凭借扁平生成的强类型字段快 `1.3x–2.9x`。在 12.4 KB 消息上，修改比例超过 **`~40%`**（对比 LightProto）或 **`~65%`**（对比 QuickBuffers）后，扁平急切引擎反超。
-2. **C++ 纯前缀提前退出只读场景慢于 `protozero`（A1/A2/O1a/O2a/O3a）**：当目标字段恰位于字节流最前部且允许放弃 Protobuf 严格的“后出现重复 Tag 覆盖前者（last-one-wins）”语义与随机访问时，`protozero` 可扫描 20 字节即 `break`（`21–119 ns`）；`lazy-proto` 扫描完整顶层至 EOF 以保证严格 Protobuf 语义和任意随机读写。
+1. **全树读写、从零构筑与极小包（Java B1–B4、O1、O3d）不占优**：当几乎 100% 字段均被访问/改写，或消息极小（`< 300 B`，如 241 B `MediaContent`）时，无未触及字节区间可供拼接，**LightProto 0.9.3** 与 **QuickBuffers 1.4** 凭借扁平生成的强类型字段快 `1.3x–2.9x`。在 12.4 KB `OrderEnvelope` 负载上，修改比例超过约 `~40%`（对比 LightProto）或 `~65%`（对比 QuickBuffers）的趋势区间后，扁平急切引擎反超。
+2. **C++ 纯前缀提前退出只读场景慢于 `protozero`（A1/A2/O1a/O2a/O3a）**：当目标字段恰位于字节流最前部且允许放弃 Protobuf 严格的“后出现重复 Tag 覆盖前者（last-one-wins）”语义与随机访问时，`protozero` 可扫描 20 字节即 `break`（`37–116 ns`）；`lazy-proto` 扫描完整顶层至 EOF 以保证严格 Protobuf 语义和任意随机读写。
 3. **输入缓冲区生命周期耦合（GC Pinning 风险）**：与 LightProto（`materialize()` 前）及 `protozero` 类似，`lazy-proto` 持有原始输入缓冲区引用（`byte[]` / `const uint8_t*`）。调用方就地篡改输入数组会破坏视图；在 Java 中长期缓存一个源自 1 MB 大包的小视图会锚定整块 1 MB 底层数组（需显式拷贝/序列化脱钩）。官方 PB 与 QuickBuffers 在解析时即与输入缓冲解耦。
 4. **默认延迟校验（Deferred Validation）**：未访问的子消息在 `wrap()`/`parseFrom()` 阶段不展开，损坏的深层嵌套字节仅在访问时或显式调用 `validateDeep()`/`validate_deep()` 时报错（全量校验会抵消懒解析收益）。
-5. **代码生成与 Protobuf 全生态特性尚待补齐**：当前缺少 `protoc-gen-lazyproto` 插件（通用 `RawWireView`/`WireView` 按字段号访问，较强类型生成代码更易出错且全树读略慢）；尚未提供 `oneof` 互斥辅助、`map<K,V>` 类型化视图、`packed` 重复基础类型拼接辅助、JSON/TextFormat、Descriptor 反射、gRPC Stub 及 Compat 层 `equals`/`hashCode`。
-6. **Java Compat 层重写入开销较高**：`lazy-proto-compat` 在 A1–A6 表现优异（`0–200 B/op`），但 B1–B3 全量构筑/改写受限于外挂 COW `WireOverlay` 与 `ByteString` 桥接，产生 `1–5 KB/op` 分配且明显慢于 `lazy-proto-core` 与 LightProto/QuickBuffers。
+5. **刻意聚焦单线程特定场景（不做通用全特性覆盖）**：JSON/TextFormat、Descriptor 反射、gRPC Stub、`equals`/`hashCode` 及复杂特性（如 `Any`、扩展字段）不在目标范围内；多线程不可变快照模式（Mode 3）因复杂度与分配税过高已**冻结开发**，有此需求应直接使用官方 `protobuf-java`。
 
 ### 5.4 工程选型速查表
 
 | 典型业务场景 | Java 推荐 | C++ 推荐 | 核心原因 |
 | :--- | :--- | :--- | :--- |
-| **API 网关、RPC 代理、消息路由、PII 脱敏、字段富化、OTel Collector**（`> 400 B`、修改 `< 40%`、必须保留未知字段） | **`lazy-proto`** (`Raw` / `Compat`) | **`lazy-proto`** (`WireView` / 强类型) | 比 LightProto 快 `4x–34x`、比 `libprotobuf` 快 `15x–159x`，`0 B/op`，自动保留未知字段 |
-| **极致低延迟纯前缀只读路由**（仅读前 1–2 字段、无修改、确定无重复覆盖 Tag） | **`lazy-proto` Raw** / **LightProto** | **Mapbox `protozero`** | 流式游标读完前缀即提前终止（`21–40 ns`） |
+| **API 网关、RPC 代理、消息路由、PII 脱敏、字段富化、多路扇出、深嵌套批处理代理**（`> 400 B`、稀疏/局部修改、单线程复用、必须保留未知字段） | **`lazy-proto`** Mode 1 (`Raw`) 或 Mode 2 (`MutableCompat`) | **`lazy-proto`** Mode 1 (`WireView` / 强类型) | 比 LightProto 快 `4x–34x`、比 `libprotobuf` 快 `13x–150x`，`0 B/op`，自动保留未知字段，支持内容版本化多路扇出缓存 |
+| **极致低延迟纯前缀只读路由**（仅读前 1–2 字段、无修改、确定无重复覆盖 Tag） | **`lazy-proto` Raw** / **LightProto** | **Mapbox `protozero`** | 流式游标读完前缀即提前终止（`37–50 ns`） |
 | **全树业务逻辑、DB/缓存反序列化、`< 300 B` 极小 RPC、从零构筑消息** | **LightProto 0.9.3**（允许 Netty）或 **QuickBuffers 1.4**（无 Netty） | **`protozero`**（只读）/ **`libprotobuf` Reuse**（可变 DOM） | 100% 字段触及时，扁平生成字段免除 Tape 间接开销 |
-| **全规范 Protobuf 特性**（反射/Descriptor、`Any`、JSON、gRPC、团队通用安全） | **官方 `protobuf-java`** | **官方 `libprotobuf`** | 生态完整、无边界特性裁剪 |
-
-> **下一步最高收益演进方向**：实现轻量级 **`protoc-gen-lazyproto` 代码生成器**（同步补齐 `packed` repeated 基础类型与 `oneof` 支持），让任意 `.proto` 无需手写即可直接获得 `RawOrderEnvelope` / `OrderEnvelopeView` 级性能。
+| **通用多线程不可变对象树与全规范 Protobuf 特性**（反射/Descriptor、`Any`、JSON、gRPC） | **官方 `protobuf-java`** *(不推荐冻结的 Mode 3)* | **官方 `libprotobuf`** | 生态完整、无边界特性裁剪、天然线程安全 |
 
 ---
 
 ## 6. 核心结论与仓库索引
 
 1. **Java 分层效果与真实性能边界**：将 `io.lazyproto.core`（`RawOrderEnvelope` / `RawWireView`）从 `Message`/`Builder` 兼容税中剥离后，Java Lower Level 在 **A1–A6、B1、B4 复用场景全部达到 `0 B/op`**（A2–A6 最高达 `28.71x`，B3 追平官方至 `0.97x`）；在需要 100% 解码全量 JVM `String` 的 **B2 劣势场景**中，Lower Level（`15,160 ns, 15,520 B`）优于 Compat（`18,437 ns, 19,545 B`），但仍明显慢于 Eager 单遍顺序反序列化（`0.46x`），符合“按需懒解析适用稀疏读写、全树 `String` 读取不占优”的架构预期。
-2. **C++ 纯 Lower Level 在严格对等生命周期下全面领先**：即便在每轮新建对象（`Lazy-Fresh` vs `PB-Fresh`）并开启输出防 DCE 保活后，A1–A6 仍实现 **`22.07x ~ 37.72x`** 领先，B1–B3 实现 **`2.29x ~ 10.39x`** 领先；复用模式下全场景 **`0 B/op`** 且全部优于 `libprotobuf` Reuse（含 B4 极小包 `1.15x`）。
+2. **C++ 纯 Lower Level 在严格对等生命周期下全面领先**：即便在每轮新建对象（`Lazy-Fresh` vs `PB-Fresh`）并启用每轮 `do_not_optimize` + `clobber_memory()` + `observe_output` 防优化屏障后，A1–A6 仍实现 **`23.39x ~ 34.67x`** 领先，B1–B3 实现 **`2.16x ~ 6.85x`** 领先；复用模式下全场景 **`0 B/op`** 且全部优于 `libprotobuf` Reuse（含 B4 极小包 `1.01x`）。
 3. **仓库索引**：
    - 统一协议定义：[order_envelope.proto](proto/order_envelope.proto)、[open_benchmarks.proto](proto/open_benchmarks.proto)
    - Java Lower Level（`lazy-proto-core`，零 `protobuf-java` 依赖）：[WireTape.java](lazy-proto-core/src/main/java/io/lazyproto/core/WireTape.java)、[ScratchUtf8Arena.java](lazy-proto-core/src/main/java/io/lazyproto/core/ScratchUtf8Arena.java)、[RawOrderEnvelope.java](lazy-proto-core/src/main/java/io/lazyproto/core/RawOrderEnvelope.java)、[RawWireView.java](lazy-proto-core/src/main/java/io/lazyproto/core/RawWireView.java)

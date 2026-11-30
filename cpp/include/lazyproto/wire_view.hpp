@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lazyproto/tape.hpp"
+#include <memory>
 
 namespace lazyproto {
 
@@ -102,6 +103,26 @@ public:
 
     size_t raw_size() const noexcept { return raw_len_; }
 
+    int32_t find_last_tape_idx_of_type(const FieldCache& fc, uint8_t expected_wt) const noexcept {
+        if (fc.last_tape_idx >= 0) {
+            const TapeEntry& e = tape_[static_cast<uint32_t>(fc.last_tape_idx)];
+            if (e.wire_type() == expected_wt) return fc.last_tape_idx;
+        }
+        for (size_t i = fc.repeated_tape_indices.size(); i > 0; --i) {
+            uint32_t t_idx = fc.repeated_tape_indices[i - 1];
+            if (tape_[t_idx].wire_type() == expected_wt) {
+                return static_cast<int32_t>(t_idx);
+            }
+        }
+        return -1;
+    }
+
+    static size_t effective_repeated_count(const FieldCache& fc) noexcept {
+        if (!fc.present || fc.state == FieldState::DELETED) return 0;
+        if (fc.state == FieldState::SCALAR_OVERRIDE || fc.state == FieldState::SUBVIEW_OVERRIDE) return 1;
+        return fc.repeated_tape_indices.size();
+    }
+
     // ==================== Read API ====================
 
     bool has(uint32_t field_number) {
@@ -113,9 +134,9 @@ public:
         if (!fc) return default_val;
         if (fc->decoded && fc->kind == CacheKind::VARINT) return fc->num_val;
         if (fc->state == FieldState::SCALAR_OVERRIDE || fc->state == FieldState::SUBVIEW_OVERRIDE) return default_val;
-        if (fc->last_tape_idx < 0) return default_val;
-        const TapeEntry& e = tape_[static_cast<uint32_t>(fc->last_tape_idx)];
-        if (e.wire_type() != WIRETYPE_VARINT) return default_val;
+        int32_t t_idx = find_last_tape_idx_of_type(*fc, WIRETYPE_VARINT);
+        if (t_idx < 0) return default_val;
+        const TapeEntry& e = tape_[static_cast<uint32_t>(t_idx)];
         fc->num_val = read_varint64_at(buf_, e.value_offset());
         fc->kind = CacheKind::VARINT;
         fc->decoded = true;
@@ -131,9 +152,9 @@ public:
         if (!fc) return default_val;
         if (fc->decoded && fc->kind == CacheKind::FIXED32) return static_cast<uint32_t>(fc->num_val);
         if (fc->state == FieldState::SCALAR_OVERRIDE || fc->state == FieldState::SUBVIEW_OVERRIDE) return default_val;
-        if (fc->last_tape_idx < 0) return default_val;
-        const TapeEntry& e = tape_[static_cast<uint32_t>(fc->last_tape_idx)];
-        if (e.wire_type() != WIRETYPE_FIXED32) return default_val;
+        int32_t t_idx = find_last_tape_idx_of_type(*fc, WIRETYPE_FIXED32);
+        if (t_idx < 0) return default_val;
+        const TapeEntry& e = tape_[static_cast<uint32_t>(t_idx)];
         fc->num_val = read_fixed32_at(buf_, e.value_offset());
         fc->kind = CacheKind::FIXED32;
         fc->decoded = true;
@@ -145,9 +166,9 @@ public:
         if (!fc) return default_val;
         if (fc->decoded && fc->kind == CacheKind::FIXED64) return fc->num_val;
         if (fc->state == FieldState::SCALAR_OVERRIDE || fc->state == FieldState::SUBVIEW_OVERRIDE) return default_val;
-        if (fc->last_tape_idx < 0) return default_val;
-        const TapeEntry& e = tape_[static_cast<uint32_t>(fc->last_tape_idx)];
-        if (e.wire_type() != WIRETYPE_FIXED64) return default_val;
+        int32_t t_idx = find_last_tape_idx_of_type(*fc, WIRETYPE_FIXED64);
+        if (t_idx < 0) return default_val;
+        const TapeEntry& e = tape_[static_cast<uint32_t>(t_idx)];
         fc->num_val = read_fixed64_at(buf_, e.value_offset());
         fc->kind = CacheKind::FIXED64;
         fc->decoded = true;
@@ -174,12 +195,30 @@ public:
             if (fc->kind != CacheKind::BYTES) return {};
             return fc->bytes_in_arena ? arena_.resolve(fc->arena_ref) : fc->bytes_val;
         }
+        if (fc->state == FieldState::REPEATED_PATCHED) {
+            for (size_t i = fc->repeated_tape_indices.size(); i > 0; --i) {
+                size_t idx = i - 1;
+                uint32_t t_idx = fc->repeated_tape_indices[idx];
+                const TapeEntry& e = tape_[t_idx];
+                if (e.wire_type() == WIRETYPE_LENGTH_DELIMITED) {
+                    if (idx < fc->repeated_child_pool_indices.size()) {
+                        uint32_t pidx = fc->repeated_child_pool_indices[idx];
+                        if (pidx != UINT32_MAX && !child_pool_[pidx]->is_clean()) {
+                            child_pool_[pidx]->merge_to(fc->materialized_sub_tmp);
+                            return fc->materialized_sub_tmp;
+                        }
+                    }
+                    return std::string_view(reinterpret_cast<const char*>(buf_ + e.value_offset()), e.value_length());
+                }
+            }
+            return {};
+        }
         if (fc->decoded && fc->kind == CacheKind::BYTES) {
             return fc->bytes_in_arena ? arena_.resolve(fc->arena_ref) : fc->bytes_val;
         }
-        if (fc->last_tape_idx < 0) return {};
-        const TapeEntry& e = tape_[static_cast<uint32_t>(fc->last_tape_idx)];
-        if (e.wire_type() != WIRETYPE_LENGTH_DELIMITED) return {};
+        int32_t t_idx = find_last_tape_idx_of_type(*fc, WIRETYPE_LENGTH_DELIMITED);
+        if (t_idx < 0) return {};
+        const TapeEntry& e = tape_[static_cast<uint32_t>(t_idx)];
         fc->bytes_val = std::string_view(reinterpret_cast<const char*>(buf_ + e.value_offset()), e.value_length());
         fc->bytes_in_arena = false;
         if (fc->kind == CacheKind::NONE) {
@@ -193,10 +232,21 @@ public:
         ensure_scanned();
         int32_t s = find_or_create_slot(field_number);
         FieldCache& fc = slots_[static_cast<size_t>(s)];
-        if (fc.child_pool_idx != UINT32_MAX) {
+        if (fc.state == FieldState::REPEATED_PATCHED && fc.repeated_tape_indices.size() == 1U
+                && !fc.repeated_child_pool_indices.empty() && fc.repeated_child_pool_indices[0] != UINT32_MAX) {
+            return *child_pool_[fc.repeated_child_pool_indices[0]];
+        }
+        if (fc.child_pool_idx != UINT32_MAX && fc.state != FieldState::REPEATED_PATCHED) {
             return *child_pool_[fc.child_pool_idx];
         }
-        WireView* child = alloc_child(field_number, -1);
+        WireView* child = (fc.child_pool_idx != UINT32_MAX)
+                ? child_pool_[fc.child_pool_idx].get()
+                : alloc_child(field_number, -1);
+        if (fc.child_pool_idx == UINT32_MAX) {
+            fc.child_pool_idx = static_cast<uint32_t>(child_pool_used_ - 1);
+        } else {
+            child->reset_internal(nullptr, 0);
+        }
         if (fc.present && fc.state != FieldState::DELETED) {
             if (fc.state == FieldState::SCALAR_OVERRIDE) {
                 if (fc.kind == CacheKind::BYTES) {
@@ -205,11 +255,30 @@ public:
                     child->reset_internal(reinterpret_cast<const uint8_t*>(child->owned_input_copy_.data()),
                                           child->owned_input_copy_.size());
                 }
+            } else if (fc.state == FieldState::REPEATED_PATCHED) {
+                child->owned_input_copy_.clear();
+                std::string part_tmp;
+                for (size_t i = 0; i < fc.repeated_tape_indices.size(); i++) {
+                    uint32_t t_idx = fc.repeated_tape_indices[i];
+                    const TapeEntry& e = tape_[t_idx];
+                    if (e.wire_type() != WIRETYPE_LENGTH_DELIMITED) continue;
+                    if (i < fc.repeated_child_pool_indices.size()
+                            && fc.repeated_child_pool_indices[i] != UINT32_MAX
+                            && !child_pool_[fc.repeated_child_pool_indices[i]]->is_clean()) {
+                        child_pool_[fc.repeated_child_pool_indices[i]]->merge_to(part_tmp);
+                        child->owned_input_copy_.append(part_tmp);
+                    } else {
+                        child->owned_input_copy_.append(reinterpret_cast<const char*>(buf_ + e.value_offset()), e.value_length());
+                    }
+                }
+                child->reset_internal(reinterpret_cast<const uint8_t*>(child->owned_input_copy_.data()),
+                                      child->owned_input_copy_.size());
             } else if (fc.repeated_tape_indices.size() > 1U) {
                 child->wrap_multi_segments(buf_, tape_, fc.repeated_tape_indices);
-            } else if (fc.last_tape_idx >= 0) {
-                const TapeEntry& e = tape_[static_cast<uint32_t>(fc.last_tape_idx)];
-                if (e.wire_type() == WIRETYPE_LENGTH_DELIMITED) {
+            } else {
+                int32_t t_idx = find_last_tape_idx_of_type(fc, WIRETYPE_LENGTH_DELIMITED);
+                if (t_idx >= 0) {
+                    const TapeEntry& e = tape_[static_cast<uint32_t>(t_idx)];
                     child->reset_internal(buf_ + e.value_offset(), e.value_length());
                 }
             }
@@ -217,11 +286,10 @@ public:
         child->parent_ = this;
         child->parent_field_ = field_number;
         child->parent_repeated_idx_ = -1;
-        if (fc.state != FieldState::SCALAR_OVERRIDE) {
+        if (fc.state != FieldState::SCALAR_OVERRIDE && fc.state != FieldState::REPEATED_PATCHED) {
             fc.kind = CacheKind::SUBVIEW;
             fc.decoded = true;
         }
-        fc.child_pool_idx = static_cast<uint32_t>(child_pool_used_ - 1);
         return *child;
     }
 
@@ -229,19 +297,28 @@ public:
         ensure_scanned();
         int32_t s = find_slot(field_number);
         if (s < 0) return 0;
-        const FieldCache& fc = slots_[static_cast<size_t>(s)];
-        if (fc.state == FieldState::DELETED) return 0;
-        return fc.repeated_tape_indices.size();
+        return effective_repeated_count(slots_[static_cast<size_t>(s)]);
     }
 
     std::string_view get_repeated_bytes(uint32_t field_number, size_t idx) {
         ensure_scanned();
         int32_t s = find_slot(field_number);
-        if (s < 0 || slots_[static_cast<size_t>(s)].state == FieldState::DELETED
-                || idx >= slots_[static_cast<size_t>(s)].repeated_tape_indices.size()) {
+        if (s < 0) throw std::out_of_range("WireView get_repeated_bytes index out of range");
+        FieldCache& fc = slots_[static_cast<size_t>(s)];
+        if (idx >= effective_repeated_count(fc)) {
             throw std::out_of_range("WireView get_repeated_bytes index out of range");
         }
-        uint32_t t_idx = slots_[static_cast<size_t>(s)].repeated_tape_indices[idx];
+        if (fc.state == FieldState::SCALAR_OVERRIDE || fc.state == FieldState::SUBVIEW_OVERRIDE) {
+            return get_bytes(field_number);
+        }
+        if (fc.state == FieldState::REPEATED_PATCHED && idx < fc.repeated_child_pool_indices.size()) {
+            uint32_t pidx = fc.repeated_child_pool_indices[idx];
+            if (pidx != UINT32_MAX && !child_pool_[pidx]->is_clean()) {
+                child_pool_[pidx]->merge_to(fc.materialized_sub_tmp);
+                return fc.materialized_sub_tmp;
+            }
+        }
+        uint32_t t_idx = fc.repeated_tape_indices[idx];
         const TapeEntry& e = tape_[t_idx];
         if (e.wire_type() != WIRETYPE_LENGTH_DELIMITED) return {};
         return std::string_view(reinterpret_cast<const char*>(buf_ + e.value_offset()), e.value_length());
@@ -250,11 +327,14 @@ public:
     WireView& repeated_sub(uint32_t field_number, size_t idx) {
         ensure_scanned();
         int32_t s = find_slot(field_number);
-        if (s < 0 || slots_[static_cast<size_t>(s)].state == FieldState::DELETED
-                || idx >= slots_[static_cast<size_t>(s)].repeated_tape_indices.size()) {
+        if (s < 0) throw std::out_of_range("WireView repeated_sub index out of range");
+        FieldCache& fc = slots_[static_cast<size_t>(s)];
+        if (idx >= effective_repeated_count(fc)) {
             throw std::out_of_range("WireView repeated_sub index out of range");
         }
-        FieldCache& fc = slots_[static_cast<size_t>(s)];
+        if (fc.state == FieldState::SCALAR_OVERRIDE || fc.state == FieldState::SUBVIEW_OVERRIDE) {
+            return sub(field_number);
+        }
         if (fc.repeated_child_pool_indices.size() < fc.repeated_tape_indices.size()) {
             fc.repeated_child_pool_indices.resize(fc.repeated_tape_indices.size(), UINT32_MAX);
         }
@@ -351,6 +431,7 @@ public:
             }
             has_deleted_ = true;
         }
+        content_version_++;
         notify_parent();
         return *this;
     }
@@ -428,6 +509,50 @@ public:
         out.resize(actual);
     }
 
+    uint64_t content_version() const noexcept { return content_version_; }
+
+    bool has_cached_encoded() const noexcept {
+        return encoded_cache_version_ == content_version_;
+    }
+
+    /**
+     * Opt-in content-version-cached output view for single-thread multi-egress fan-out.
+     * Encodes once per content_version() into a reusable internal buffer (0 B/op on cache hit
+     * and steady-state reuse). Valid until next mutation, child mutation, or wrap().
+     */
+    std::string_view cached_encoded_view() {
+        if (encoded_cache_version_ != content_version_) {
+            merge_to(encoded_cache_);
+            encoded_cache_version_ = content_version_;
+        }
+        return encoded_cache_;
+    }
+
+    size_t write_cached_to_buffer(uint8_t* out_buf, size_t out_cap) {
+        std::string_view sv = cached_encoded_view();
+        if (out_cap < sv.size()) throw std::length_error("WireView cached output buffer too small");
+        if (!sv.empty()) std::memcpy(out_buf, sv.data(), sv.size());
+        return sv.size();
+    }
+
+    /**
+     * Returns an immutable ref-counted encoded snapshot for the current content_version().
+     * Safe for asynchronous/multi-egress holds across subsequent mutations or wrap() calls.
+     */
+    std::shared_ptr<const std::string> shared_encoded_bytes() {
+        if (shared_cache_version_ != content_version_ || !shared_encoded_cache_) {
+            auto buf = std::make_shared<std::string>();
+            if (encoded_cache_version_ == content_version_) {
+                buf->assign(encoded_cache_.data(), encoded_cache_.size());
+            } else {
+                merge_to(*buf);
+            }
+            shared_encoded_cache_ = std::move(buf);
+            shared_cache_version_ = content_version_;
+        }
+        return shared_encoded_cache_;
+    }
+
 private:
     const uint8_t* buf_ = nullptr;
     uint32_t raw_len_ = 0;
@@ -438,6 +563,11 @@ private:
     uint32_t same_size_dirty_count_ = 0;
     uint32_t var_size_dirty_count_ = 0;
     uint32_t appended_count_ = 0;
+    uint64_t content_version_ = 1;
+    uint64_t encoded_cache_version_ = 0;
+    std::string encoded_cache_;
+    uint64_t shared_cache_version_ = 0;
+    std::shared_ptr<const std::string> shared_encoded_cache_;
 
     TapeStorage<16> tape_;
     std::vector<FieldCache> slots_;
@@ -454,6 +584,7 @@ private:
     int32_t parent_repeated_idx_ = -1;
 
     void reset_internal(const uint8_t* data, size_t len) noexcept {
+        content_version_++;
         buf_ = data;
         raw_len_ = static_cast<uint32_t>(len);
         scanned_ = false;
@@ -645,6 +776,7 @@ private:
             fc.dirty_mode = DirtyMode::APPENDED;
             appended_count_++;
         }
+        content_version_++;
     }
 
     void notify_parent() noexcept {
@@ -654,6 +786,7 @@ private:
     }
 
     void on_child_dirty(uint32_t field_number, int32_t rep_idx, const WireView& child) noexcept {
+        content_version_++;
         int32_t s = find_slot(field_number);
         if (s < 0) return;
         FieldCache& fc = slots_[static_cast<size_t>(s)];
@@ -663,13 +796,18 @@ private:
                 fc.state = FieldState::REPEATED_PATCHED;
                 fc.present = true;
             }
+            fc.decoded = false;
             uint32_t t_idx = fc.repeated_tape_indices[static_cast<size_t>(rep_idx)];
             TapeEntry& e = tape_[t_idx];
             uint8_t prev = e.flags;
             if (prev == FLAG_DIRTY_SAME_SIZE) same_size_dirty_count_--;
             else if (prev == FLAG_DIRTY_VAR_SIZE) var_size_dirty_count_--;
             else fc.rep_dirty_count++;
-            if (child.is_same_size_dirty_only()) {
+            bool in_place_backed = e.wire_type() == WIRETYPE_LENGTH_DELIMITED
+                    && buf_ != nullptr
+                    && child.buf_ == buf_ + e.value_offset()
+                    && child.raw_len_ == e.value_length();
+            if (in_place_backed && child.is_same_size_dirty_only()) {
                 e.flags = FLAG_DIRTY_SAME_SIZE;
                 same_size_dirty_count_++;
             } else {
@@ -687,7 +825,12 @@ private:
                     tape_[fc.repeated_tape_indices[i]].flags = FLAG_SHADOWED;
                 }
                 TapeEntry& tail = tape_[fc.repeated_tape_indices.back()];
-                if (fc.repeated_tape_indices.size() == 1U && child.is_same_size_dirty_only()) {
+                bool in_place_backed = fc.repeated_tape_indices.size() == 1U
+                        && tail.wire_type() == WIRETYPE_LENGTH_DELIMITED
+                        && buf_ != nullptr
+                        && child.buf_ == buf_ + tail.value_offset()
+                        && child.raw_len_ == tail.value_length();
+                if (in_place_backed && child.is_same_size_dirty_only()) {
                     tail.flags = FLAG_DIRTY_SAME_SIZE;
                     fc.dirty_mode = DirtyMode::SAME_SIZE;
                     same_size_dirty_count_++;

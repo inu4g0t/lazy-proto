@@ -1,7 +1,11 @@
 package io.lazyproto.runtime;
 
 /**
+ * <b>[Mode 3 — Thread-Safe Immutable Compat | FROZEN / NOT RECOMMENDED]</b>
  * Base class for external Copy-on-Write write overlays attached to an {@link ImmutableWireBase}.
+ *
+ * <p><b>Maintenance status:</b> Frozen; prefer Mode 1 ({@code lazy-proto-core}) or Mode 2
+ * ({@link AbstractMutableCompatMessage}) for single-threaded zero-allocation workloads.
  *
  * <p>All mutations live exclusively inside {@code WireOverlay}; the underlying {@code ImmutableWireBase}
  * is never modified. Calling {@link #freeze()} marks this overlay and any active dirty child overlays

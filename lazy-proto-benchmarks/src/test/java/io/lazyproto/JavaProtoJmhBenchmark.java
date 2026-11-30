@@ -6,6 +6,7 @@ import com.google.protobuf.UnknownFieldSet;
 import io.lazyproto.bench.proto.OrderEnvelope;
 import io.lazyproto.core.RawOrderEnvelope;
 import io.lazyproto.model.LazyOrderProto.LazyOrderEnvelope;
+import io.lazyproto.model.MutableOrderProto.MutableOrderEnvelope;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import org.openjdk.jmh.annotations.*;
@@ -76,6 +77,7 @@ public class JavaProtoJmhBenchmark {
     private ByteBuf lpTinyIn;
     private ByteBuf lpOutBuf;
     private LazyOrderEnvelope.Builder lazyBuilder;
+    private MutableOrderEnvelope mutableCompatMsg;
     private RawOrderEnvelope rawMsg;
 
     private int iterCounter;
@@ -110,6 +112,7 @@ public class JavaProtoJmhBenchmark {
         lpTinyIn = Unpooled.wrappedBuffer(tinyBytes);
         lpOutBuf = Unpooled.wrappedBuffer(outBuf);
         lazyBuilder = LazyOrderEnvelope.newBuilder();
+        mutableCompatMsg = MutableOrderEnvelope.newBuilder();
         rawMsg = new RawOrderEnvelope();
     }
 
@@ -170,6 +173,25 @@ public class JavaProtoJmhBenchmark {
     }
 
     @Benchmark
+    public long a1_partialRead_mutableCompat() {
+        mutableCompatMsg.reuse(complexBytes, 0, complexBytes.length);
+        return mutableCompatMsg.getOrderId() + mutableCompatMsg.getStatus()
+                + mutableCompatMsg.getUserOrBuilder().getVipLevel();
+    }
+
+    @Benchmark
+    public long a1_partialRead_lazyCompatFreshImm() {
+        LazyOrderEnvelope m = LazyOrderEnvelope.parseFrom(complexBytes);
+        return m.getOrderId() + m.getStatus() + m.getUserOrBuilder().getVipLevel();
+    }
+
+    @Benchmark
+    public long a1_partialRead_mutableCompatFresh() {
+        MutableOrderEnvelope m = MutableOrderEnvelope.parseFrom(complexBytes);
+        return m.getOrderId() + m.getStatus() + m.getUserOrBuilder().getVipLevel();
+    }
+
+    @Benchmark
     public long a1_partialRead_lazyRaw() {
         rawMsg.wrap(complexBytes, 0, complexBytes.length);
         return rawMsg.getOrderId() + rawMsg.getStatus() + rawMsg.user().getVipLevel();
@@ -208,6 +230,13 @@ public class JavaProtoJmhBenchmark {
         lazyBuilder.reuse(complexBytes, 0, complexBytes.length);
         return (lazyBuilder.getOrderId() > 0 && lazyBuilder.getStatus() == 1)
                 ? consumeWritten(lazyBuilder.writeToBuffer(outBuf, 0)) : 0;
+    }
+
+    @Benchmark
+    public int a2_passthrough_mutableCompat() {
+        mutableCompatMsg.reuse(complexBytes, 0, complexBytes.length);
+        return (mutableCompatMsg.getOrderId() > 0 && mutableCompatMsg.getStatus() == 1)
+                ? consumeWritten(mutableCompatMsg.build().writeToBuffer(outBuf, 0)) : 0;
     }
 
     @Benchmark
@@ -277,6 +306,32 @@ public class JavaProtoJmhBenchmark {
     }
 
     @Benchmark
+    public int a3_fixedMutate_mutableCompat() {
+        long ts = 1800000000000L + (iterCounter++ & 0xFF);
+        mutableCompatMsg.reuse(complexBytes, 0, complexBytes.length).toBuilder().setStatus(2).setUpdatedAtFixed64(ts);
+        mutableCompatMsg.getUserBuilder().setScore(98.75);
+        return consumeWritten(mutableCompatMsg.build().writeToBuffer(outBuf, 0));
+    }
+
+    @Benchmark
+    public int a3_fixedMutate_lazyCompatFreshImm() {
+        long ts = 1800000000000L + (iterCounter++ & 0xFF);
+        LazyOrderEnvelope.Builder b = LazyOrderEnvelope.parseFrom(complexBytes).toBuilder();
+        b.setStatus(2).setUpdatedAtFixed64(ts);
+        b.getUserBuilder().setScore(98.75);
+        return consumeWritten(b.build().writeToBuffer(outBuf, 0));
+    }
+
+    @Benchmark
+    public int a3_fixedMutate_mutableCompatFresh() {
+        long ts = 1800000000000L + (iterCounter++ & 0xFF);
+        MutableOrderEnvelope b = MutableOrderEnvelope.parseFrom(complexBytes).toBuilder();
+        b.setStatus(2).setUpdatedAtFixed64(ts);
+        b.getUserBuilder().setScore(98.75);
+        return consumeWritten(b.build().writeToBuffer(outBuf, 0));
+    }
+
+    @Benchmark
     public int a3_fixedMutate_lazyRaw() {
         long ts = 1800000000000L + (iterCounter++ & 0xFF);
         rawMsg.wrap(complexBytes, 0, complexBytes.length).setStatus(2).setUpdatedAtFixed64(ts);
@@ -324,6 +379,14 @@ public class JavaProtoJmhBenchmark {
     }
 
     @Benchmark
+    public int a4_varMutate_mutableCompat() {
+        mutableCompatMsg.reuse(complexBytes, 0, complexBytes.length).toBuilder()
+                .setBuyerName("alexander_the_great_vip_buyer").setStatus(50000);
+        mutableCompatMsg.getUserBuilder().setCity("SHANGHAI_PUDONG");
+        return consumeWritten(mutableCompatMsg.build().writeToBuffer(outBuf, 0));
+    }
+
+    @Benchmark
     public int a4_varMutate_lazyRaw() {
         rawMsg.wrap(complexBytes, 0, complexBytes.length)
                 .setBuyerName("alexander_the_great_vip_buyer").setStatus(50000);
@@ -367,6 +430,13 @@ public class JavaProtoJmhBenchmark {
     }
 
     @Benchmark
+    public int a5_mutate1of100_mutableCompat() {
+        mutableCompatMsg.reuse(complexBytes, 0, complexBytes.length).toBuilder();
+        mutableCompatMsg.getItemsBuilder(42).setQuantity(999).setDescription("UPDATED_ITEM_42_DESC");
+        return consumeWritten(mutableCompatMsg.build().writeToBuffer(outBuf, 0));
+    }
+
+    @Benchmark
     public int a5_mutate1of100_lazyRaw() {
         rawMsg.wrap(complexBytes, 0, complexBytes.length);
         rawMsg.items(42).setQuantity(999).setDescription("UPDATED_ITEM_42_DESC");
@@ -403,6 +473,12 @@ public class JavaProtoJmhBenchmark {
     public int a6_redact_lazyCompat() {
         lazyBuilder.reuse(complexBytes, 0, complexBytes.length).clearAuthToken();
         return consumeWritten(lazyBuilder.writeToBuffer(outBuf, 0));
+    }
+
+    @Benchmark
+    public int a6_redact_mutableCompat() {
+        mutableCompatMsg.reuse(complexBytes, 0, complexBytes.length).toBuilder().clearAuthToken();
+        return consumeWritten(mutableCompatMsg.build().writeToBuffer(outBuf, 0));
     }
 
     @Benchmark
@@ -490,6 +566,24 @@ public class JavaProtoJmhBenchmark {
     }
 
     @Benchmark
+    public int b1_buildScratch_mutableCompat() {
+        int iter = iterCounter++;
+        mutableCompatMsg.clear()
+                .setOrderId(202611240001L + iter).setBuyerName("scratch_buyer").setStatus(1)
+                .setUpdatedAtFixed64(1795497000123L).setPayloadBytes(smallPayload)
+                .setAuthToken("token-123456").setTraceId("trace-123456").setTotalCents(99000L);
+        mutableCompatMsg.getUserBuilder()
+                .setUserId(88001122L).setCity("SHANGHAI").setVipLevel(3)
+                .setScore(95.5).setEmail("alice@example.com");
+        for (int i = 0; i < 10; i++) {
+            mutableCompatMsg.addItemsBuilder()
+                    .setItemId(100L + i).setSku(SKU_TABLE[i]).setQuantity(2)
+                    .setPriceCents(1500L).setDescription("Item desc");
+        }
+        return consumeWritten(mutableCompatMsg.build().writeToBuffer(outBuf, 0));
+    }
+
+    @Benchmark
     public int b1_buildScratch_lazyRaw() {
         int iter = iterCounter++;
         rawMsg.initScratch()
@@ -539,6 +633,12 @@ public class JavaProtoJmhBenchmark {
     }
 
     @Benchmark
+    public long b2_fullRead_mutableCompat() {
+        mutableCompatMsg.reuse(complexBytes, 0, complexBytes.length);
+        return readMutableCompatFull(mutableCompatMsg);
+    }
+
+    @Benchmark
     public long b2_fullRead_lazyRaw() {
         rawMsg.wrap(complexBytes, 0, complexBytes.length);
         return readRawFull(rawMsg);
@@ -577,6 +677,13 @@ public class JavaProtoJmhBenchmark {
         lazyBuilder.reuse(mediumBytes, 0, mediumBytes.length);
         mutateLazyBuilderFull(lazyBuilder, newPayload);
         return consumeWritten(lazyBuilder.writeToBuffer(outBuf, 0));
+    }
+
+    @Benchmark
+    public int b3_fullMutate_mutableCompat() {
+        mutableCompatMsg.reuse(mediumBytes, 0, mediumBytes.length);
+        mutateMutableCompatFull(mutableCompatMsg, newPayload);
+        return consumeWritten(mutableCompatMsg.build().writeToBuffer(outBuf, 0));
     }
 
     @Benchmark
@@ -623,6 +730,14 @@ public class JavaProtoJmhBenchmark {
         long sum = lazyBuilder.getOrderId() + lazyBuilder.getStatus() + lazyBuilder.getTotalCents();
         lazyBuilder.setOrderId(sum + 100000000L).setStatus(30000).setTotalCents(999999999L);
         return consumeWritten(lazyBuilder.writeToBuffer(outBuf, 0));
+    }
+
+    @Benchmark
+    public int b4_tinyMutate_mutableCompat() {
+        mutableCompatMsg.reuse(tinyBytes, 0, tinyBytes.length);
+        long sum = mutableCompatMsg.getOrderId() + mutableCompatMsg.getStatus() + mutableCompatMsg.getTotalCents();
+        mutableCompatMsg.setOrderId(sum + 100000000L).setStatus(30000).setTotalCents(999999999L);
+        return consumeWritten(mutableCompatMsg.build().writeToBuffer(outBuf, 0));
     }
 
     @Benchmark
@@ -696,6 +811,22 @@ public class JavaProtoJmhBenchmark {
         int n = b.getItemsCount();
         for (int i = 0; i < n; i++) {
             var item = b.getItemsOrBuilder(i);
+            sum += item.getItemId() + item.getSku().length() + item.getQuantity()
+                    + item.getPriceCents() + item.getDescription().length();
+        }
+        return sum;
+    }
+
+    static long readMutableCompatFull(MutableOrderEnvelope msg) {
+        long sum = msg.getOrderId() + msg.getBuyerName().length() + msg.getStatus()
+                + msg.getUpdatedAtFixed64() + msg.getPayloadLength()
+                + msg.getAuthToken().length() + msg.getTraceId().length() + msg.getTotalCents();
+        var u = msg.getUserOrBuilder();
+        sum += u.getUserId() + u.getCity().length() + u.getVipLevel()
+                + (long) u.getScore() + u.getEmail().length();
+        int n = msg.getItemsCount();
+        for (int i = 0; i < n; i++) {
+            var item = msg.getItemsOrBuilder(i);
             sum += item.getItemId() + item.getSku().length() + item.getQuantity()
                     + item.getPriceCents() + item.getDescription().length();
         }
@@ -793,6 +924,26 @@ public class JavaProtoJmhBenchmark {
         int cnt = b.getItemsCount();
         for (int i = 0; i < cnt; i++) {
             b.getItemsBuilder(i)
+                    .setItemId(9000000L + i).setSku(MUT_SKU_TABLE[i])
+                    .setQuantity(50000).setPriceCents(10L).setDescription("Short");
+        }
+    }
+
+    static void mutateMutableCompatFull(MutableOrderEnvelope msg, byte[] newPayload) {
+        msg.setOrderId(1L)
+                .setBuyerName("mutated_full_tree_buyer_name_long")
+                .setStatus(99999)
+                .setUpdatedAtFixed64(42L)
+                .setPayloadBytes(newPayload)
+                .setAuthToken("new_short_tok")
+                .setTraceId("new_trace_id_full_mutation_long_string")
+                .setTotalCents(5L);
+        msg.getUserBuilder()
+                .setUserId(2L).setCity("GUANGZHOU_FULL_MUTATE")
+                .setVipLevel(10000).setScore(12.34).setEmail("full_mutate_user@example.org");
+        int cnt = msg.getItemsCount();
+        for (int i = 0; i < cnt; i++) {
+            msg.getItemsBuilder(i)
                     .setItemId(9000000L + i).setSku(MUT_SKU_TABLE[i])
                     .setQuantity(50000).setPriceCents(10L).setDescription("Short");
         }

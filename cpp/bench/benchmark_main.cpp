@@ -82,22 +82,43 @@ struct FullBenchRow {
 
 static volatile uint64_t g_blackhole = 0;
 
+template <typename T>
+inline void do_not_optimize(T const& val) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : : "g"(val) : "memory");
+#else
+    g_blackhole ^= static_cast<uint64_t>(val);
+#endif
+}
+
+inline void clobber_memory() noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    asm volatile("" : : : "memory");
+#endif
+}
+
 template <typename Fn>
 BenchMetric measure_bench(int warmup, int iters, Fn&& fn) {
     uint64_t sink = 0;
     for (int i = 0; i < warmup; i++) {
-        sink ^= fn(i);
+        clobber_memory();
+        uint64_t r = fn(i);
+        do_not_optimize(r);
+        sink += r;
     }
-    g_blackhole ^= sink;
+    g_blackhole += sink;
 
     g_thread_alloc_bytes = 0;
     auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < iters; i++) {
-        sink ^= fn(i);
+        clobber_memory();
+        uint64_t r = fn(i);
+        do_not_optimize(r);
+        sink += r;
     }
     auto t1 = std::chrono::steady_clock::now();
     uint64_t total_alloc = g_thread_alloc_bytes;
-    g_blackhole ^= sink;
+    g_blackhole += sink;
 
     double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / iters;
     return {ns, total_alloc / static_cast<uint64_t>(iters)};

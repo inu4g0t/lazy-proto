@@ -94,12 +94,23 @@ public class LowerLevelFuzzAndRegressionTest {
         });
         assertThrows(IllegalArgumentException.class, () -> LazyOrderEnvelope.parseFrom(truncTagOnly).getBuyerName());
 
-        byte[] outer = new byte[] {0x2A, 0x01, 0x12, 0x00, 0x08, 0x01};
-        assertThrows(IllegalArgumentException.class, () -> {
-            RawOrderEnvelope env = new RawOrderEnvelope().wrap(outer, 0, outer.length);
-            env.user().getCity();
-        });
-        assertThrows(IllegalArgumentException.class, () -> LazyOrderEnvelope.parseFrom(outer).getUser().getCity());
+        // Sub-slice boundary regression: outer has valid top-level field #1 = 1 after truncated user (#5 len=1, body={0x12}).
+        // Verify root scanning succeeds cleanly and exception originates strictly from user.getCity()!
+        byte[] outer = new byte[] {0x2A, 0x01, 0x12, 0x08, 0x01};
+        RawOrderEnvelope rawOuter = new RawOrderEnvelope().wrap(outer, 0, outer.length);
+        assertEquals(1L, rawOuter.getOrderId(), "Valid top-level field must decode cleanly before sub-slice scan");
+        RawOrderEnvelope.RawUserProfile rawUser = rawOuter.user();
+        assertThrows(IllegalArgumentException.class, rawUser::getCity, "Truncated nested LEN header must fail in getCity()");
+
+        LazyOrderEnvelope lazyOuter = LazyOrderEnvelope.parseFrom(outer);
+        assertEquals(1L, lazyOuter.getOrderId(), "Compat valid top-level field must decode cleanly");
+        var lazyUser = lazyOuter.getUser();
+        assertThrows(IllegalArgumentException.class, lazyUser::getCity, "Compat truncated nested LEN header must fail in getCity()");
+
+        RawWireView wvOuter = new RawWireView().wrap(outer, 0, outer.length);
+        assertEquals(1L, wvOuter.getInt64(1), "Generic RawWireView valid top-level field must decode cleanly");
+        RawWireView wvUser = wvOuter.sub(5);
+        assertThrows(IllegalArgumentException.class, () -> wvUser.getString(2), "Generic sub-slice must fail inside child scan");
 
         byte[] overflowLen = new byte[] {
                 0x12, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, 0x07, 'a', 'b'
@@ -574,6 +585,236 @@ public class LowerLevelFuzzAndRegressionTest {
         assertEquals(expected.getAuthToken(), actual.getAuthToken());
         assertEquals(expected.getTraceId(), actual.getTraceId());
         assertEquals(expected.getTotalCents(), actual.getTotalCents());
+
+        // Invariant: in-memory getters & repeated views must agree with official parser decoded from current output
+        assertEquals(actual.getOrderId(), view.getInt64(1));
+        assertEquals(actual.getBuyerName(), view.getString(2));
+        assertEquals(actual.getStatus(), view.getInt32(3));
+        assertEquals(actual.getItemsCount(), view.repeatedCount(6));
+        for (int i = 0; i < actual.getItemsCount(); i++) {
+            assertEquals(actual.getItems(i).getQuantity(), view.repeatedSub(6, i).getInt32(3));
+        }
+    }
+
+    @Test
+    @DisplayName("Issue #10-1: Repeated getters/count/subView unify effective field version across all states")
+    void testIssue10_RepeatedEffectiveVersionMatrix() throws Exception {
+        // Repro A: Java string override must be visible to both getString and getRepeatedString/getRepeatedSlice
+        byte[] strIn = new byte[] {0x12, 0x03, 'o', 'l', 'd'};
+        for (boolean precache : new boolean[] {false, true}) {
+            RawWireView v = new RawWireView().wrap(strIn, 0, strIn.length);
+            if (precache) {
+                assertEquals("old", v.getString(2));
+                assertEquals("old", v.getRepeatedString(2, 0));
+            }
+            v.setString(2, "new");
+            assertEquals(1, v.repeatedCount(2));
+            assertEquals("new", v.getString(2));
+            assertEquals("new", v.getRepeatedString(2, 0));
+            assertTrue(v.getRepeatedSlice(2, 0).contentEqualsAscii("new"));
+            assertEquals("new", OrderEnvelope.parseFrom(v.toByteArray()).getBuyerName());
+
+            // Var-size replacement
+            v.setString(2, "much_longer_replacement");
+            assertEquals("much_longer_replacement", v.getRepeatedString(2, 0));
+            assertEquals("much_longer_replacement", OrderEnvelope.parseFrom(v.toByteArray()).getBuyerName());
+        }
+
+        // Repro B (Java mirror): repeatedSub().wrap(replacement) reflected in getRepeatedSlice/getSlice/sub/output
+        byte[] repIn = new byte[] {0x32, 0x02, 0x18, 0x01};
+        byte[] q9 = new byte[] {0x18, 0x09};
+        byte[] q129 = new byte[] {0x18, (byte) 0x81, 0x01};
+        for (byte[] repl : new byte[][] {q9, q129}) {
+            RawWireView parent = new RawWireView().wrap(repIn, 0, repIn.length);
+            parent.repeatedSub(6, 0).wrap(repl, 0, repl.length);
+            assertEquals(1, parent.repeatedCount(6));
+            var slice = parent.getRepeatedSlice(6, 0);
+            assertArrayEquals(repl, Arrays.copyOfRange(slice.array(), slice.offset(), slice.offset() + slice.length()));
+            var singSlice = parent.getSlice(6);
+            assertArrayEquals(repl, Arrays.copyOfRange(singSlice.array(), singSlice.offset(), singSlice.offset() + singSlice.length()));
+            OrderEnvelope dec = OrderEnvelope.parseFrom(parent.toByteArray());
+            assertEquals(1, dec.getItemsCount());
+            assertEquals(repl == q9 ? 9 : 129, dec.getItems(0).getQuantity());
+            assertEquals(dec.getItems(0).getQuantity(), parent.sub(6).getInt32(3));
+        }
+
+        // Repro C: setBytes after reading repeatedSub(6,0), then re-fetch repeatedSub(6,0) and read + mutate
+        for (boolean precache : new boolean[] {false, true}) {
+            for (byte[] repl : new byte[][] {q9, q129}) {
+                RawWireView parent = new RawWireView().wrap(repIn, 0, repIn.length);
+                if (precache) {
+                    assertEquals(1, parent.repeatedSub(6, 0).getInt32(3));
+                }
+                parent.setBytes(6, repl, 0, repl.length);
+                assertEquals(1, parent.repeatedCount(6));
+                int expectedQty = (repl == q9) ? 9 : 129;
+                assertEquals(expectedQty, parent.repeatedSub(6, 0).getInt32(3));
+                assertEquals(expectedQty, OrderEnvelope.parseFrom(parent.toByteArray()).getItems(0).getQuantity());
+
+                // Subsequent child setter on re-fetched repeatedSub
+                parent.repeatedSub(6, 0).setInt32(3, 2);
+                assertEquals(2, parent.repeatedSub(6, 0).getInt32(3));
+                assertEquals(2, parent.sub(6).getInt32(3));
+                OrderEnvelope dec2 = OrderEnvelope.parseFrom(parent.toByteArray());
+                assertEquals(1, dec2.getItemsCount());
+                assertEquals(2, dec2.getItems(0).getQuantity());
+            }
+        }
+
+        // Same-size override with a DIFFERENT untouched sibling field (sku="A" -> sku="B"),
+        // then same-size child mutation on quantity (9 -> 2): must NOT revert sku back to "A"!
+        byte[] withSkuA = new byte[] {0x32, 0x05, 0x12, 0x01, 'A', 0x18, 0x01};
+        byte[] withSkuB = new byte[] {0x12, 0x01, 'B', 0x18, 0x09};
+        RawWireView sib = new RawWireView().wrap(withSkuA, 0, withSkuA.length);
+        sib.setBytes(6, withSkuB, 0, withSkuB.length);
+        sib.repeatedSub(6, 0).setInt32(3, 2);
+        OrderEnvelope decSib = OrderEnvelope.parseFrom(sib.toByteArray());
+        assertEquals(1, decSib.getItemsCount());
+        assertEquals("B", decSib.getItems(0).getSku());
+        assertEquals(2, decSib.getItems(0).getQuantity());
+
+        // Multi-element collapse: 2 repeated items -> setBytes collapses to 1 -> repeatedCount==1, idx 1 throws
+        byte[] twoItems = new byte[] {0x32, 0x02, 0x18, 0x01, 0x32, 0x02, 0x18, 0x05};
+        RawWireView multi = new RawWireView().wrap(twoItems, 0, twoItems.length);
+        assertEquals(2, multi.repeatedCount(6));
+        multi.setBytes(6, q129, 0, q129.length);
+        assertEquals(1, multi.repeatedCount(6));
+        assertEquals(129, multi.repeatedSub(6, 0).getInt32(3));
+        assertThrows(IndexOutOfBoundsException.class, () -> multi.repeatedSub(6, 1));
+        assertThrows(IndexOutOfBoundsException.class, () -> multi.getRepeatedString(6, 1));
+        OrderEnvelope decCollapsed = OrderEnvelope.parseFrom(multi.toByteArray());
+        assertEquals(1, decCollapsed.getItemsCount());
+        assertEquals(129, decCollapsed.getItems(0).getQuantity());
+    }
+
+    @Test
+    @DisplayName("Issue #10-2 & #10-3: Mixed wire-type fallback matches DESIGN.md + large-then-small reuse isolation")
+    void testIssue10_MixedWireTypeAndLargeToSmallReuse() throws Exception {
+        // 08 01 (field 1 VARINT=1), 0A 01 78 (field 1 LEN="x")
+        byte[] mixed = new byte[] {0x08, 0x01, 0x0A, 0x01, 0x78};
+
+        RawWireView wv = new RawWireView().wrap(mixed, 0, mixed.length);
+        assertEquals(1, wv.getInt32(1), "RawWireView must fall back to last matching VARINT record");
+        assertEquals("x", wv.getString(1), "RawWireView must read last matching LEN record");
+        // Verify official parser on OrderEnvelope (#1 is int64) agrees: order_id == 1
+        OrderEnvelope offMixed = OrderEnvelope.parseFrom(mixed);
+        assertEquals(1L, offMixed.getOrderId());
+
+        io.lazyproto.dynamic.ProtoDocument doc = io.lazyproto.dynamic.ProtoDocument.wrapBytes(mixed);
+        assertEquals(1, doc.getInt32(1), "ProtoDocument must fall back to last matching VARINT record");
+        assertEquals("x", doc.getString(1), "ProtoDocument must read last matching LEN record");
+
+        // Large 12.4KB message followed by tiny 8-byte message on reused RawOrderEnvelope & RawWireView & LazyBuilder
+        byte[] large = LazyProtoCorrectnessTest.createComplexOrderBytes(100, 4096);
+        byte[] tiny = OrderEnvelope.newBuilder().setOrderId(7L).setStatus(3).build().toByteArray();
+
+        RawOrderEnvelope raw = new RawOrderEnvelope();
+        raw.wrap(large, 0, large.length);
+        assertEquals(100, raw.getItemsCount());
+        assertEquals("alice_wonderland", raw.getBuyerName());
+        raw.wrap(tiny, 0, tiny.length);
+        assertEquals(7L, raw.getOrderId());
+        assertEquals(3, raw.getStatus());
+        assertEquals(0, raw.getItemsCount());
+        assertEquals("", raw.getBuyerName());
+        assertEquals(OrderEnvelope.parseFrom(tiny), OrderEnvelope.parseFrom(raw.toByteArray()));
+
+        RawWireView gw = new RawWireView();
+        gw.wrap(large, 0, large.length);
+        assertEquals(100, gw.repeatedCount(6));
+        gw.wrap(tiny, 0, tiny.length);
+        assertEquals(0, gw.repeatedCount(6));
+        assertEquals("", gw.getString(2));
+        assertEquals(OrderEnvelope.parseFrom(tiny), OrderEnvelope.parseFrom(gw.toByteArray()));
+    }
+
+    @Test
+    @DisplayName("Issue #10-5: Content-versioned output cache shares immutable bytes across multi-egress & sibling branches")
+    void testIssue10_ContentVersionOutputCacheAndFanout() throws Exception {
+        byte[] rawBytes = LazyProtoCorrectnessTest.createComplexOrderBytes(20, 512);
+
+        // 1. Java Compat (LazyOrderEnvelope): common edit -> build -> sibling fan-out
+        LazyOrderEnvelope shared = LazyOrderEnvelope.parseFrom(rawBytes).toBuilder()
+                .clearAuthToken()
+                .setStatus(42)
+                .build();
+        assertFalse(shared.hasCachedEncoded());
+
+        // Create two sibling branches BEFORE first encode!
+        LazyOrderEnvelope.Builder branchReadOnly = shared.toBuilder();
+        LazyOrderEnvelope.Builder branchMutated = shared.toBuilder();
+
+        // First egress triggers encoding once into shared cell
+        var bs1 = shared.encodedByteString();
+        assertTrue(shared.hasCachedEncoded());
+        assertSame(bs1, shared.encodedByteString(), "Repeated encodedByteString() must return identical cached instance");
+        assertSame(bs1, branchReadOnly.encodedByteString(), "Unmodified sibling branch must share cached ByteString");
+        assertSame(bs1, branchReadOnly.build().encodedByteString(), "Built unmodified sibling must share cached ByteString");
+
+        // Defensive copy contract of toByteArray() must remain intact
+        byte[] copy = shared.toByteArray();
+        copy[0] ^= (byte) 0xFF;
+        assertEquals(bs1, shared.encodedByteString(), "Mutating toByteArray() output must not corrupt cached output");
+
+        // Read-only ByteBuffer must reject mutation
+        var roBuf = shared.asReadOnlyEncodedBuffer();
+        assertTrue(roBuf.isReadOnly());
+        assertEquals(bs1.size(), roBuf.remaining());
+
+        // Mutating child on sibling branch must invalidate ONLY that branch's version/cache
+        long verBefore = branchMutated.contentVersion();
+        branchMutated.getUserBuilder().setCity("SHENZHEN");
+        assertTrue(branchMutated.contentVersion() > verBefore);
+        assertFalse(branchMutated.hasCachedEncoded());
+        var bsMut = branchMutated.encodedByteString();
+        assertNotEquals(bs1, bsMut);
+        assertEquals("SH", OrderEnvelope.parseFrom(bs1).getUser().getCity(), "Original snapshot must remain unaffected");
+        assertEquals("SHENZHEN", OrderEnvelope.parseFrom(bsMut).getUser().getCity());
+        assertEquals("SH", OrderEnvelope.parseFrom(branchReadOnly.encodedByteString()).getUser().getCity(),
+                "Read-only sibling must remain unaffected");
+
+        // 2. Java Lower Level (RawOrderEnvelope & RawWireView): contentVersion + cachedEncodedView + copyEncodedBytes
+        RawOrderEnvelope env = new RawOrderEnvelope().wrap(rawBytes, 0, rawBytes.length);
+        env.clearAuthToken().setStatus(42);
+        long v1 = env.contentVersion();
+        assertFalse(env.hasCachedEncoded());
+        var s1 = env.cachedEncodedView();
+        assertTrue(env.hasCachedEncoded());
+        byte[] asyncHold = env.copyEncodedBytes();
+        assertEquals(OrderEnvelope.parseFrom(bs1), OrderEnvelope.parseFrom(asyncHold));
+
+        // Same version -> cache hit
+        byte[] out1 = new byte[s1.length() + 64];
+        int w1 = env.writeCachedToBuffer(out1, 0);
+        assertArrayEquals(asyncHold, Arrays.copyOf(out1, w1));
+        assertEquals(v1, env.contentVersion());
+
+        // Child mutation invalidates cache; asyncHold remains untouched
+        env.user().setCity("BEIJING");
+        assertTrue(env.contentVersion() > v1);
+        assertFalse(env.hasCachedEncoded());
+        byte[] updated = env.copyEncodedBytes();
+        assertEquals("BEIJING", OrderEnvelope.parseFrom(updated).getUser().getCity());
+        assertEquals("SH", OrderEnvelope.parseFrom(asyncHold).getUser().getCity(), "Async copy must stay immutable");
+
+        // Appended item mutation also invalidates cache
+        long vApp = env.contentVersion();
+        env.addItem().setItemId(999L).setQuantity(3);
+        assertTrue(env.contentVersion() > vApp);
+        long vApp2 = env.contentVersion();
+        env.items(env.getItemsCount() - 1).setQuantity(7);
+        assertTrue(env.contentVersion() > vApp2);
+
+        // RawWireView cache invalidation on child edit & wrap()
+        RawWireView rwv = new RawWireView().wrap(rawBytes, 0, rawBytes.length);
+        rwv.erase(8).setInt32(3, 42);
+        byte[] rwvSnap = rwv.copyEncodedBytes();
+        assertTrue(rwv.hasCachedEncoded());
+        assertEquals(OrderEnvelope.parseFrom(bs1), OrderEnvelope.parseFrom(rwvSnap));
+        rwv.sub(5).setString(2, "CHENGDU");
+        assertFalse(rwv.hasCachedEncoded());
+        assertEquals("CHENGDU", OrderEnvelope.parseFrom(rwv.copyEncodedBytes()).getUser().getCity());
+        assertEquals("SH", OrderEnvelope.parseFrom(rwvSnap).getUser().getCity());
     }
 
     private static byte[] buildSplitUserBytes() {

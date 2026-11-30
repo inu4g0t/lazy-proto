@@ -9,6 +9,7 @@ import io.lazyproto.bench.open.proto.PulsarMessageMetadata;
 import io.lazyproto.bench.proto.OrderEnvelope;
 import io.lazyproto.core.RawOrderEnvelope;
 import io.lazyproto.core.RawWireView;
+import io.lazyproto.model.LazyOrderProto.LazyOrderEnvelope;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import org.openjdk.jmh.annotations.*;
@@ -78,12 +79,14 @@ public class OpenBenchmarksJmh {
     private ByteBuf lpOtelIn;
     private RawWireView rawOtel;
 
-    // O4: OrderEnvelope Selectivity Sweep
+    // O4: OrderEnvelope Selectivity Sweep & O5: Multi-Egress Fan-Out
     private OrderEnvelope.Builder offOrder;
     private io.lazyproto.bench.quickbuf.OrderEnvelope qbOrder;
     private io.lazyproto.bench.lightproto.OrderEnvelope lpOrder;
     private ByteBuf lpOrderIn;
     private RawOrderEnvelope rawOrder;
+    private RawOrderEnvelope rawOrderPreCached;
+    private LazyOrderEnvelope compatPreCached;
 
     @Setup(Level.Trial)
     public void setup() throws IOException {
@@ -121,6 +124,12 @@ public class OpenBenchmarksJmh {
         lpOrder = new io.lazyproto.bench.lightproto.OrderEnvelope();
         lpOrderIn = Unpooled.wrappedBuffer(orderBytesNoUnk);
         rawOrder = new RawOrderEnvelope();
+        rawOrderPreCached = new RawOrderEnvelope().wrap(orderBytesNoUnk, 0, orderBytesNoUnk.length)
+                .clearAuthToken().setStatus(42);
+        rawOrderPreCached.cachedEncodedView();
+        compatPreCached = LazyOrderEnvelope.parseFrom(orderBytesNoUnk).toBuilder()
+                .clearAuthToken().setStatus(42).build();
+        compatPreCached.encodedByteString();
     }
 
     private int consumeWritten(int written) {
@@ -517,6 +526,68 @@ public class OpenBenchmarksJmh {
     }
 
     // =========================================================================
+    // O5: Multi-Egress Content-Versioned Cache (Issue #10-5, 1x Redact + 4x Fan-Out)
+    // =========================================================================
+
+    @Benchmark
+    public int o5_cacheHit_lazyRawView() {
+        var s = rawOrderPreCached.cachedEncodedView();
+        return s.length() + (s.array()[s.offset()] & 0xFF) + (s.array()[s.offset() + s.length() - 1] & 0xFF);
+    }
+
+    @Benchmark
+    public int o5_cacheHit_lazyCompatByteString() {
+        var bs = compatPreCached.encodedByteString();
+        return bs.size() + (bs.byteAt(0) & 0xFF) + (bs.byteAt(bs.size() - 1) & 0xFF);
+    }
+
+    @Benchmark
+    public int o5_fanout4_lightProto() {
+        lpOrderIn.setIndex(0, orderBytesNoUnk.length);
+        lpOrder.parseFrom(lpOrderIn, orderBytesNoUnk.length);
+        lpOrder.clearAuthToken().setStatus(42);
+        int sum = 0;
+        for (int e = 0; e < 4; e++) {
+            lpOut.clear();
+            sum += consumeWritten(lpOrder.writeTo(lpOut));
+        }
+        return sum;
+    }
+
+    @Benchmark
+    public int o5_fanout4_lazyRawUncached() {
+        rawOrder.wrap(orderBytesNoUnk, 0, orderBytesNoUnk.length).clearAuthToken().setStatus(42);
+        int sum = 0;
+        for (int e = 0; e < 4; e++) {
+            sum += consumeWritten(rawOrder.writeToBuffer(outBuf, 0));
+        }
+        return sum;
+    }
+
+    @Benchmark
+    public int o5_fanout4_lazyRawCachedView() {
+        rawOrder.wrap(orderBytesNoUnk, 0, orderBytesNoUnk.length).clearAuthToken().setStatus(42);
+        int sum = 0;
+        for (int e = 0; e < 4; e++) {
+            var s = rawOrder.cachedEncodedView();
+            sum += s.length() + (s.array()[s.offset()] & 0xFF) + (s.array()[s.offset() + s.length() - 1] & 0xFF);
+        }
+        return sum;
+    }
+
+    @Benchmark
+    public int o5_fanout4_lazyCompatSnapshot() {
+        LazyOrderEnvelope snap = LazyOrderEnvelope.parseFrom(orderBytesNoUnk).toBuilder()
+                .clearAuthToken().setStatus(42).build();
+        int sum = 0;
+        for (int e = 0; e < 4; e++) {
+            var bs = snap.encodedByteString();
+            sum += bs.size() + (bs.byteAt(0) & 0xFF) + (bs.byteAt(bs.size() - 1) & 0xFF);
+        }
+        return sum;
+    }
+
+    // =========================================================================
     // Full-read helpers (shared with OpenBenchmarksParityTest)
     // =========================================================================
 
@@ -638,7 +709,8 @@ public class OpenBenchmarksJmh {
             }
             for (int s = 0; s < rs.getScopeSpansCount(); s++) {
                 var ss = rs.getScopeSpansOrBuilder(s);
-                sum += ss.getScopeOrBuilder().getName().length() + ss.getScopeOrBuilder().getVersion().length();
+                sum += ss.getScopeOrBuilder().getName().length() + ss.getScopeOrBuilder().getVersion().length()
+                        + ss.getSchemaUrl().length();
                 for (int i = 0; i < ss.getSpansCount(); i++) {
                     var sp = ss.getSpansOrBuilder(i);
                     sum += sp.getTraceId().size() + sp.getSpanId().size() + sp.getParentSpanId().size()
@@ -668,7 +740,8 @@ public class OpenBenchmarksJmh {
             var ssList = rs.getScopeSpans();
             for (int s = 0; s < ssList.length(); s++) {
                 var ss = ssList.get(s);
-                sum += ss.getScope().getName().length() + ss.getScope().getVersion().length();
+                sum += ss.getScope().getName().length() + ss.getScope().getVersion().length()
+                        + ss.getSchemaUrl().length();
                 var spans = ss.getSpans();
                 for (int i = 0; i < spans.length(); i++) {
                     var sp = spans.get(i);
@@ -698,7 +771,8 @@ public class OpenBenchmarksJmh {
             }
             for (int s = 0; s < rs.getScopeSpansCount(); s++) {
                 var ss = rs.getScopeSpanAt(s);
-                sum += ss.getScope().getName().length() + ss.getScope().getVersion().length();
+                sum += ss.getScope().getName().length() + ss.getScope().getVersion().length()
+                        + ss.getSchemaUrl().length();
                 for (int i = 0; i < ss.getSpansCount(); i++) {
                     var sp = ss.getSpanAt(i);
                     sum += sp.getTraceIdSize() + sp.getSpanIdSize() + sp.getParentSpanIdSize()
@@ -730,7 +804,7 @@ public class OpenBenchmarksJmh {
             for (int s = 0; s < ssn; s++) {
                 RawWireView ss = rs.repeatedSub(2, s);
                 RawWireView sc = ss.sub(1);
-                sum += sc.getString(1).length() + sc.getString(2).length();
+                sum += sc.getString(1).length() + sc.getString(2).length() + ss.getString(3).length();
                 int spn = ss.repeatedCount(2);
                 for (int i = 0; i < spn; i++) {
                     RawWireView sp = ss.repeatedSub(2, i);
