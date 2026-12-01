@@ -288,6 +288,44 @@ public class Issue11CompilerRegressionTest {
             invoke(w, "wrap", new Class<?>[] {byte[].class, int.class, int.class}, wrappedWire, 0, wrappedWire.length);
             assertArrayEquals(new byte[] {0x0A, 0x03, 0x0A, 0x01, 0x01}, (byte[]) invoke(w, "toByteArray"),
                     "Nested Wrapper DROP must strip child packed closed enum and propagate dirty state to parent");
+
+            // (7) Issue #14-3: DROP retry after truncated packed closed enum exception must keep throwing (never bypass guard)
+            byte[] truncPacked = new byte[] {0x0A, 0x02, 0x01, (byte) 0x80};
+            invoke(m, "wrap", new Class<?>[] {byte[].class, int.class, int.class}, truncPacked, 0, truncPacked.length);
+            assertThrowsRuntime(() -> invoke(m, "toByteArray"));
+            assertThrowsRuntime(() -> invoke(m, "toByteArray"));
+            // Re-wrapping valid input recovers normally
+            invoke(m, "wrap", new Class<?>[] {byte[].class, int.class, int.class}, packedWithUnk, 0, packedWithUnk.length);
+            assertArrayEquals(expectedClean, (byte[]) invoke(m, "toByteArray"),
+                    "Re-wrapping valid input after DROP exception must recover cleanly");
+        }
+
+        // ---- Issue #14-3 (partial strip + subsequent corrupt packed enum retry) ----
+        String twoFieldProto = """
+                syntax = "proto2";
+                package issue14.drop2;
+                option java_package = "io.lazyproto.test.issue14.drop2";
+                option java_multiple_files = true;
+
+                enum E {
+                  ZERO = 0;
+                  ONE = 1;
+                }
+
+                message TwoPacked {
+                  repeated E e1 = 1 [packed = true];
+                  repeated E e2 = 2 [packed = true];
+                }
+                """;
+        try (URLClassLoader cl = generateAndCompileJavaCore(tmp.resolve("drop14_two"), "two.proto", twoFieldProto,
+                "target=java_core,unknown_fields=drop")) {
+            Class<?> tpCls = cl.loadClass("io.lazyproto.test.issue14.drop2.TwoPacked");
+            Object tp = tpCls.getDeclaredConstructor().newInstance();
+            // e1 = [1, 99] (valid, stripped first), e2 = [1, truncated 0x80] (throws)
+            byte[] partialCorrupt = new byte[] {0x0A, 0x02, 0x01, 0x63, 0x12, 0x02, 0x01, (byte) 0x80};
+            invoke(tp, "wrap", new Class<?>[] {byte[].class, int.class, int.class}, partialCorrupt, 0, partialCorrupt.length);
+            assertThrowsRuntime(() -> invoke(tp, "toByteArray"));
+            assertThrowsRuntime(() -> invoke(tp, "toByteArray"));
         }
 
         // ---- Issue #13-4: PRESERVE mode clearE() ----

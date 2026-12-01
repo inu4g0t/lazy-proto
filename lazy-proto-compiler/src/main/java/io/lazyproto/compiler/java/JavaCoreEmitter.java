@@ -581,7 +581,6 @@ public final class JavaCoreEmitter {
             w.blankLine();
             w.openBlock("public void stripUnknownsDeep()");
             w.line("if (unknownsStripped) return;");
-            w.line("unknownsStripped = true;");
             w.line("ensureScanned();");
             w.line("if (hasDeleted) notifyParent();");
             for (FieldModel f : mm.fields()) {
@@ -605,6 +604,7 @@ public final class JavaCoreEmitter {
                     w.closeBlock();
                 }
             }
+            w.line("unknownsStripped = true;");
             w.closeBlock();
         }
 
