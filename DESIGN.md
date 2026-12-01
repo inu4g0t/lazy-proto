@@ -704,7 +704,7 @@ view.wrap(next_ptr, 0, next_len); // snap 仍保持字节不可变与内存安�
      - `toByteArray()` 命中缓存时返回 `Arrays.copyOf` 防御性拷贝，严格保持调用方修改返回数组不污染缓存的语义；
    - 在 `AbstractLazyBuilder` 中维护单调递增的 **`contentVersion`**：
      - 任何直接字段写、子 Builder 脏传播、`mergeFrom`、`clear()`、`reuse()` 均调用 `bumpContentVersion()`，立即清空并脱钩旧缓存引用；
-     - `msg.toBuilder()` 与 `builder.clone()` 通过 `inheritCachedEncodedFrom(...)` 共享同一只读 `EncodedOutputCell`：若下游分支未再修改而直接 `build()` 或写出，直接零拷贝复用同一份最终编码字节；一旦该分支发生首次修改，立刻 `bumpContentVersion()` 独立分叉，不影响原快照或其他兄弟分支。
+     - `msg.toBuilder()`（以及 `ProtoDocument.Builder.clone()`）通过 `inheritCachedEncodedFrom(...)` 共享同一只读 `EncodedOutputCell`：若下游分支未再修改而直接 `build()` 或写出，直接零拷贝复用同一份最终编码字节；一旦该分支发生首次修改，立刻 `bumpContentVersion()` 独立分叉，不影响原快照或其他兄弟分支（注：Mode 3 手写 typed `Builder.clone()` 未接该继承且 Mode 3 现已冻结，详见 [UNSUPPORTED.md](UNSUPPORTED.md)）。
 2. **Lower Level（Java `RawOrderEnvelope` / `RawWireView` & C++20 `OrderEnvelopeView` / `WireView`）**：
    - 仅增加轻量整型版本号 `contentVersion`（`uint64_t content_version_`），**默认 `writeToBuffer()` / `merge_to()` 路径零开销、零分配（保持原有单路 `0 B/op` 性能）**；
    - 提供显式 **Opt-In** 缓存接口：

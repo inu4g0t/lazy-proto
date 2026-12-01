@@ -2,7 +2,7 @@
 
 **Lazy-Proto** 是一个面向**特定高性能场景**（单线程 EventLoop / Thread-per-Core 网关路由、RPC 代理、消息脱敏、字段富化、多路扇出）的 Protocol Buffers 操纵引擎，通过 **按需延迟反序列化 + 读写缓存 + 输入字节拼接序列化** 消除不必要的编解码与堆分配。
 
-> **定位声明**：本项目聚焦于**“读少、改少、大部分字节原样透传”的单线程高吞吐数据面场景**，**不试图覆盖所有通用 Protobuf 场景**（如全树业务逻辑、反射/Descriptor、通用多线程不可变共享对象树等场景请直接使用官方 Protobuf 或 LightProto/QuickBuffers）。
+> **定位声明**：本项目聚焦于**“读少、改少、大部分字节原样透传”的单线程高吞吐数据面场景**，**不试图覆盖所有通用 Protobuf 场景**（如全树业务逻辑、反射/Descriptor、通用多线程不可变共享对象树等场景请直接使用官方 Protobuf 或 LightProto/QuickBuffers）。完整不支持行为、编译期拒绝清单与冻结模式说明见 **[UNSUPPORTED.md](UNSUPPORTED.md)**。
 
 ---
 
@@ -39,24 +39,28 @@
 
 > 说明：Java Lower Level 在全部 9 个非 `String` 解码场景中均为 `0 B/op`（B2 仅分配必选的 `15,520 B` `String`），C++20 Lower Reuse 在全部 10 个场景中均为 `0 B/op`。完整含 Java Track I、C++ `PB-Fresh`/`Lazy-Fresh`/`Lazy-WrapAlloc` 的详细数据见 [TECHNICAL_REPORT.md](TECHNICAL_REPORT.md) 与 [DESIGN.md](DESIGN.md)。
 
-### Java 21 JMH 1.37 (`-prof gc`) 横向对比（Official PB vs QuickBuffers 1.4 vs LightProto 0.9.3 vs `lazy-proto` 三模式）
+### Java 21 JMH 1.37 (`-prof gc`) 横向对比（Official PB vs QuickBuffers 1.4 vs LightProto 0.9.3 vs `lazy-proto`）
 
-在对称复用对象 + 复用输出缓冲口径下（[JavaProtoJmhBenchmark.java](lazy-proto-benchmarks/src/test/java/io/lazyproto/JavaProtoJmhBenchmark.java)，语义由 [CrossLibraryParityTest.java](lazy-proto-benchmarks/src/test/java/io/lazyproto/CrossLibraryParityTest.java) 与 [MutableCompatParityTest.java](lazy-proto-benchmarks/src/test/java/io/lazyproto/MutableCompatParityTest.java) 验证）：
+1. **5 库同轮横向对决**（[JavaProtoJmhBenchmark.java](lazy-proto-benchmarks/src/test/java/io/lazyproto/JavaProtoJmhBenchmark.java)，对称对象复用 + 输出缓冲复用，语义由 [CrossLibraryParityTest.java](lazy-proto-benchmarks/src/test/java/io/lazyproto/CrossLibraryParityTest.java) 验证）：
 
-| 场景 | 工作负载描述 | Official PB 3.25.5 | QuickBuffers 1.4 | LightProto 0.9.3 | Mode 3: `LazyCompat` *(冻结)* | **Mode 2: `MutableCompat`** | **Mode 1: `Raw`** | `Raw` vs OffPB / QB / LP |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **A1** | 只读 3 字段 (12.4 KB) | 5,714 ns (34 KB) | 3,094 ns (0 B) | 2,459 ns (0 B) | 586 ns (0 B) | **574 ns (0 B)** | **588 ns (0 B)** | **9.85x / 5.33x / 4.24x** |
-| **A2** | 读 2 字段 + 原样转发 (FP0) | 18,176 ns (38 KB) | 4,873 ns (0 B) | 3,864 ns (0 B) | 628 ns (0 B) | **616 ns (0 B)** | **617 ns (0 B)** | **28.97x / 7.77x / 6.16x** |
-| **A3** | 改 3 同长/定长字段 (FP1) | 18,568 ns (38 KB) | 4,924 ns (0 B) | 4,047 ns (0 B) | 721 ns (0 B) | **657 ns (0 B)** | **656 ns (0 B)** | **27.68x / 7.34x / 6.03x** |
-| **A4** | 改变长字符串 + City (FP2) | 20,576 ns (38 KB) | 5,019 ns (0 B) | 4,115 ns (0 B) | 1,075 ns (80 B) | **959 ns (0 B)** | **894 ns (0 B)** | **21.08x / 5.14x / 4.22x** |
-| **A5** | 100 项列表改第 42 项 | 19,338 ns (39 KB) | 4,965 ns (0 B) | 4,058 ns (0 B) | 1,254 ns (224 B) | **925 ns (0 B)** | **852 ns (0 B)** | **21.91x / 5.62x / 4.60x** |
-| **A6** | 脱敏删 `auth_token` + 转发 | 18,799 ns (38 KB) | 4,850 ns (0 B) | 3,843 ns (0 B) | 862 ns (0 B) | **732 ns (0 B)** | **733 ns (0 B)** | **25.36x / 6.54x / 5.18x** |
-| **B1** | 从零构建新消息 (10 子项) | 1,012 ns (3.0 KB) | 489 ns (0 B) | **290 ns (0 B)** | 1,038 ns (1.3 KB) | **602 ns (0 B)** | 632 ns (0 B) | 1.62x / 0.78x / 0.46x |
-| **B2** | 100% 全树读取 (100 子项) | 6,501 ns (34 KB) | 5,308 ns (15.5 KB) | **4,608 ns (15.5 KB)** | 10,826 ns (21.1 KB) | **9,149 ns (15.5 KB)** | 8,718 ns (15.5 KB) | 0.75x / 0.62x / 0.53x |
-| **B3** | 100% 全树变长改 (20 子项) | 3,658 ns (12.5 KB) | 1,609 ns (0 B) | **1,128 ns (0 B)** | 8,332 ns (5.2 KB) | **2,998 ns (0 B)** | 2,929 ns (0 B) | 1.27x / 0.56x / 0.39x |
-| **B4** | 8 字节极小包全读 + 全改 | 45.2 ns (152 B) | **18.1 ns (0 B)** | 21.3 ns (0 B) | 61.4 ns (0 B) | **56.1 ns (0 B)** | 54.0 ns (0 B) | 0.87x / 0.35x / 0.41x |
+| 场景 | 工作负载描述 | Official PB 3.25.5 | QuickBuffers 1.4 | LightProto 0.9.3 | Mode 3: `LazyCompat` *(冻结)* | **Mode 1: `Raw`** | `Raw` vs OffPB / QB / LP |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| **A1** | 只读 3 字段 (12.4 KB) | 5,714 ns (34 KB) | 3,094 ns (0 B) | 2,459 ns (0 B) | 591 ns (0 B) | **580 ns (0 B)** | **9.85x / 5.33x / 4.24x** |
+| **A2** | 读 2 字段 + 原样转发 (FP0) | 18,176 ns (38 KB) | 4,873 ns (0 B) | 3,864 ns (0 B) | 645 ns (0 B) | **627 ns (0 B)** | **28.97x / 7.77x / 6.16x** |
+| **A3** | 改 3 同长/定长字段 (FP1) | 18,568 ns (38 KB) | 4,924 ns (0 B) | 4,047 ns (0 B) | 709 ns (0 B) | **671 ns (0 B)** | **27.68x / 7.34x / 6.03x** |
+| **A4** | 改变长字符串 + City (FP2) | 20,576 ns (38 KB) | 5,019 ns (0 B) | 4,115 ns (0 B) | 1,067 ns (80 B) | **976 ns (0 B)** | **21.08x / 5.14x / 4.22x** |
+| **A5** | 100 项列表改第 42 项 | 19,338 ns (39 KB) | 4,965 ns (0 B) | 4,058 ns (0 B) | 1,232 ns (200 B) | **883 ns (0 B)** | **21.91x / 5.62x / 4.60x** |
+| **A6** | 脱敏删 `auth_token` + 转发 | 18,799 ns (38 KB) | 4,850 ns (0 B) | 3,843 ns (0 B) | 872 ns (0 B) | **741 ns (0 B)** | **25.36x / 6.54x / 5.18x** |
+| **B1** | 从零构建新消息 (10 子项) | 1,012 ns (3.0 KB) | 489 ns (0 B) | **290 ns (0 B)** | 1,032 ns (1.1 KB) | 624 ns (0 B) | 1.62x / 0.78x / 0.46x |
+| **B2** | 100% 全树读取 (100 子项) | 6,501 ns (34 KB) | 5,308 ns (15.5 KB) | **4,608 ns (15.5 KB)** | 10,421 ns (18.7 KB) | 8,629 ns (15.5 KB) | 0.75x / 0.62x / 0.53x |
+| **B3** | 100% 全树变长改 (20 子项) | 3,658 ns (12.5 KB) | 1,609 ns (0 B) | **1,128 ns (0 B)** | 8,289 ns (4.7 KB) | 2,891 ns (0 B) | 1.27x / 0.56x / 0.39x |
+| **B4** | 8 字节极小包全读 + 全改 | 45.2 ns (152 B) | **18.1 ns (0 B)** | 21.3 ns (0 B) | 62.0 ns (0 B) | 52.0 ns (0 B) | 0.87x / 0.35x / 0.41x |
 
-> **选型边界一目了然**：稀疏读写/网关转发/局部修补（A1–A6）优先选 **Mode 1 `Raw`** 或 **Mode 2 `MutableCompat`**（均 `0 B/op`，比 LightProto 快 `4.2x–6.3x`，比 QuickBuffers 快 `5.1x–7.8x`，零 Netty 依赖且保留未知字段；Mode 2 放弃线程安全后，几乎消除了全部 Compat 税，B3 比 Mode 3 快 `2.78x`）；100% 全字段构筑/全树读改/极小包（B1–B4）请直接使用 **LightProto / QuickBuffers**，通用多线程不可变场景请直接使用 **官方 Protobuf**。
+2. **`lazy-proto` 三模式独立同轮对决**（验证放弃线程安全后的 Mode 2 `MutableCompat` 收益，详见 [TECHNICAL_REPORT.md](TECHNICAL_REPORT.md) §3.3.1）：
+   - **A1–A3 / A6 / B1**：Mode 2 `MutableCompat`（`574 / 616 / 657 / 732 / 602 ns`，全 `0 B/op`）与 Mode 1 `Raw`（`588 / 617 / 656 / 733 / 632 ns`，全 `0 B/op`）几乎无差距；
+   - **A4 / A5 / B3**：Mode 2（`959 / 925 / 2,998 ns`，全 **`0 B/op`**）彻底消除 Mode 3 的 `80 B / 224 B / 5.2 KB` 堆分配，**B3 提速 `2.78x`**（对比 Mode 3 `8,332 ns`）。
+
+> **选型边界一目了然**：稀疏读写/网关转发/局部修补（A1–A6）优先选 **Mode 1 `Raw`** 或 **Mode 2 `MutableCompat`**（均 `0 B/op`，比 LightProto 快 `4.2x–6.3x`，比 QuickBuffers 快 `5.1x–7.8x`，零 Netty 依赖且保留未知字段）；100% 全字段构筑/全树读改/极小包（B1–B4）请直接使用 **LightProto / QuickBuffers**，通用多线程不可变场景请直接使用 **官方 Protobuf**。不支持的行为清单见 [UNSUPPORTED.md](UNSUPPORTED.md)。
 
 ### 开放生态标准基准与交叉点扫描（`jvm-serializers` / Apache Pulsar / OpenTelemetry / Selectivity Sweep）
 
