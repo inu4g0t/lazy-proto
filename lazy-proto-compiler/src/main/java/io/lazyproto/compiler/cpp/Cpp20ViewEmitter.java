@@ -7,7 +7,6 @@ import io.lazyproto.compiler.ir.LazySchemaIR.*;
 import io.lazyproto.compiler.java.CodeWriter;
 
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -68,57 +67,33 @@ public final class Cpp20ViewEmitter {
             for (MessageModel nm : m.nestedMessages()) nestedMsgs.add(nm.fullProtoName());
             for (EnumModel ne : m.nestedEnums()) nestedEnums.add(ne.fullProtoName());
         }
-        Map<String, Set<String>> usedByNs = new HashMap<>();
-
-        List<EnumModel> topEnums = new ArrayList<>();
         for (EnumModel em : schema.enumsByFullName().values()) {
-            if (!nestedEnums.contains(em.fullProtoName())) topEnums.add(em);
+            if (!nestedEnums.contains(em.fullProtoName())) {
+                flatEnumSimple.put(em.fullProtoName(), em.cppSimpleName());
+                flatEnumQualified.put(em.fullProtoName(), em.cppQualifiedName());
+            }
         }
-        topEnums.sort(Comparator.comparing(EnumModel::fullProtoName));
-        for (EnumModel em : topEnums) {
-            String nsPrefix = cppNamespacePrefix(em.cppQualifiedName());
-            String unique = allocateUniqueFlatName(usedByNs, nsPrefix, em.cppSimpleName());
-            flatEnumSimple.put(em.fullProtoName(), unique);
-            flatEnumQualified.put(em.fullProtoName(), nsPrefix + unique);
-        }
-
-        List<MessageModel> topMsgs = new ArrayList<>();
         for (MessageModel m : schema.messagesByFullName().values()) {
-            if (!nestedMsgs.contains(m.fullProtoName())) topMsgs.add(m);
-        }
-        topMsgs.sort(Comparator.comparing(MessageModel::fullProtoName));
-        for (MessageModel m : topMsgs) {
-            String nsPrefix = cppNamespacePrefix(m.cppQualifiedName());
-            String unique = allocateUniqueFlatName(usedByNs, nsPrefix, m.cppSimpleName());
-            flatMsgSimple.put(m.fullProtoName(), unique);
-            flatMsgQualified.put(m.fullProtoName(), nsPrefix + unique);
-        }
-
-        for (MessageModel m : topMsgs) {
-            String nsPrefix = cppNamespacePrefix(m.cppQualifiedName());
-            indexNestedFlatNamesRecursive(m, flatMsgSimple.get(m.fullProtoName()), nsPrefix, usedByNs);
+            if (!nestedMsgs.contains(m.fullProtoName())) {
+                String nsPrefix = cppNamespacePrefix(m.cppQualifiedName());
+                flatMsgSimple.put(m.fullProtoName(), m.cppSimpleName());
+                flatMsgQualified.put(m.fullProtoName(), m.cppQualifiedName());
+                indexNestedFlatNamesRecursive(m, escapeFlatSegment(m.cppSimpleName()), nsPrefix);
+            }
         }
     }
 
-    private void indexNestedFlatNamesRecursive(
-            MessageModel parent, String parentFlatSimple, String nsPrefix, Map<String, Set<String>> usedByNs) {
-        List<EnumModel> sortedEnums = new ArrayList<>(parent.nestedEnums());
-        sortedEnums.sort(Comparator.comparing(EnumModel::fullProtoName));
-        for (EnumModel ne : sortedEnums) {
-            String candidate = parentFlatSimple + "__lp_" + ne.cppSimpleName();
-            String unique = allocateUniqueFlatName(usedByNs, nsPrefix, candidate);
-            flatEnumSimple.put(ne.fullProtoName(), unique);
-            flatEnumQualified.put(ne.fullProtoName(), nsPrefix + unique);
+    private void indexNestedFlatNamesRecursive(MessageModel parent, String escapedParentPath, String nsPrefix) {
+        for (EnumModel ne : parent.nestedEnums()) {
+            String flat = escapedParentPath + "__lp_" + escapeFlatSegment(ne.cppSimpleName());
+            flatEnumSimple.put(ne.fullProtoName(), flat);
+            flatEnumQualified.put(ne.fullProtoName(), nsPrefix + flat);
         }
-
-        List<MessageModel> sortedMsgs = new ArrayList<>(parent.nestedMessages());
-        sortedMsgs.sort(Comparator.comparing(MessageModel::fullProtoName));
-        for (MessageModel nm : sortedMsgs) {
-            String candidate = parentFlatSimple + "__lp_" + nm.cppSimpleName();
-            String unique = allocateUniqueFlatName(usedByNs, nsPrefix, candidate);
-            flatMsgSimple.put(nm.fullProtoName(), unique);
-            flatMsgQualified.put(nm.fullProtoName(), nsPrefix + unique);
-            indexNestedFlatNamesRecursive(nm, unique, nsPrefix, usedByNs);
+        for (MessageModel nm : parent.nestedMessages()) {
+            String flat = escapedParentPath + "__lp_" + escapeFlatSegment(nm.cppSimpleName());
+            flatMsgSimple.put(nm.fullProtoName(), flat);
+            flatMsgQualified.put(nm.fullProtoName(), nsPrefix + flat);
+            indexNestedFlatNamesRecursive(nm, flat, nsPrefix);
         }
     }
 
@@ -127,19 +102,13 @@ public final class Cpp20ViewEmitter {
         return sep >= 0 ? qualifiedName.substring(0, sep + 2) : "";
     }
 
-    private static String allocateUniqueFlatName(Map<String, Set<String>> usedByNs, String nsPrefix, String candidate) {
-        Set<String> used = usedByNs.computeIfAbsent(nsPrefix, k -> new HashSet<>());
-        if (used.add(candidate)) {
-            return candidate;
-        }
-        int suffix = 2;
-        while (true) {
-            String alt = candidate + "__" + suffix;
-            if (used.add(alt)) {
-                return alt;
-            }
-            suffix++;
-        }
+    /**
+     * Batch-independent bijective escaping for flattened nested C++ type segments:
+     * replaces every {@code "__lp"} with {@code "__lpx"} so the segment delimiter {@code "__lp_"}
+     * can never occur inside any segment, ensuring deterministic names across generation batches.
+     */
+    private static String escapeFlatSegment(String segment) {
+        return segment.replace("__lp", "__lpx");
     }
 
     private String flatSimple(MessageModel mm) {
@@ -723,7 +692,6 @@ public final class Cpp20ViewEmitter {
             w.blankLine();
             w.openBlock("inline void " + scope + "::strip_unknowns_deep()");
             w.line("if (unknowns_stripped_) return;");
-            w.line("unknowns_stripped_ = true;");
             w.line("ensure_scanned();");
             w.line("if (has_deleted_) notify_parent();");
             for (FieldModel f : mm.fields()) {
@@ -739,6 +707,7 @@ public final class Cpp20ViewEmitter {
                     w.closeBlock();
                 }
             }
+            w.line("unknowns_stripped_ = true;");
             w.closeBlock();
         }
 

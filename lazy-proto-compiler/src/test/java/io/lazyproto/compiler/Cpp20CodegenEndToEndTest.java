@@ -473,6 +473,76 @@ public class Cpp20CodegenEndToEndTest {
         assertNotEquals(0, ubRes.exitCode(), "Strict UBSan must abort with non-zero exit on signed overflow");
         assertTrue(ubRes.output().contains("runtime error") || ubRes.output().contains("signed integer overflow"),
                 "Expected UBSan diagnostic in output: " + ubRes.output());
+
+        // Issue #14-2: Cross-batch C++ type naming stability (batch 1: a.proto + b.proto; batch 2: consumer.proto importing b.proto)
+        Path batchProtoDir = tmp.resolve("batch-protos");
+        Files.createDirectories(batchProtoDir);
+        Path aProto = batchProtoDir.resolve("a.proto");
+        Path bProto = batchProtoDir.resolve("b.proto");
+        Path consumerProto = batchProtoDir.resolve("consumer.proto");
+        Files.writeString(aProto, "syntax = \"proto3\";\npackage a;\nmessage X { int32 n = 1; }\n", StandardCharsets.UTF_8);
+        Files.writeString(bProto, "syntax = \"proto3\";\npackage b;\nmessage X { int32 n = 1; }\n", StandardCharsets.UTF_8);
+        Files.writeString(consumerProto, "syntax = \"proto3\";\npackage c;\nimport \"b.proto\";\nmessage Consumer { b.X x = 1; }\n", StandardCharsets.UTF_8);
+
+        Path batch1Desc = tmp.resolve("batch1.pb");
+        runCmd(protocForDesc.toString(),
+                "--proto_path=" + batchProtoDir,
+                "--include_imports",
+                "--descriptor_set_out=" + batch1Desc,
+                aProto.toString(), bProto.toString());
+        FileDescriptorSet fds1 = FileDescriptorSet.parseFrom(Files.readAllBytes(batch1Desc));
+        CodeGeneratorResponse resp1 = ProtocGenLazyProtoMain.generate(CodeGeneratorRequest.newBuilder()
+                .setParameter("target=cpp20,cpp_namespace=demo,class_suffix=View")
+                .addAllProtoFile(fds1.getFileList())
+                .addFileToGenerate("a.proto")
+                .addFileToGenerate("b.proto")
+                .build());
+        assertFalse(resp1.hasError(), "Batch 1 codegen error: " + resp1.getError());
+
+        Path batchGenDir = tmp.resolve("batch-gen");
+        Files.createDirectories(batchGenDir);
+        for (CodeGeneratorResponse.File f : resp1.getFileList()) {
+            Files.writeString(batchGenDir.resolve(f.getName()), f.getContent(), StandardCharsets.UTF_8);
+        }
+
+        // Batch 2: consumer.proto ONLY (descriptor has consumer.proto + b.proto, NO a.proto)
+        Path batch2Desc = tmp.resolve("batch2.pb");
+        runCmd(protocForDesc.toString(),
+                "--proto_path=" + batchProtoDir,
+                "--include_imports",
+                "--descriptor_set_out=" + batch2Desc,
+                consumerProto.toString());
+        FileDescriptorSet fds2 = FileDescriptorSet.parseFrom(Files.readAllBytes(batch2Desc));
+        CodeGeneratorResponse resp2 = ProtocGenLazyProtoMain.generate(CodeGeneratorRequest.newBuilder()
+                .setParameter("target=cpp20,cpp_namespace=demo,class_suffix=View")
+                .addAllProtoFile(fds2.getFileList())
+                .addFileToGenerate("consumer.proto")
+                .build());
+        assertFalse(resp2.hasError(), "Batch 2 codegen error: " + resp2.getError());
+        for (CodeGeneratorResponse.File f : resp2.getFileList()) {
+            Files.writeString(batchGenDir.resolve(f.getName()), f.getContent(), StandardCharsets.UTF_8);
+        }
+
+        Path consumerMain = tmp.resolve("consumer_test.cpp");
+        Files.writeString(consumerMain, """
+                #include <iostream>
+                #include "consumer.lazy.hpp"
+                int main() {
+                    demo::ConsumerView c;
+                    c.init_scratch();
+                    c.x().set_n(77);
+                    std::string wire = c.to_string();
+                    demo::ConsumerView c2;
+                    c2.wrap(wire);
+                    if (c2.x().n() != 77) return 1;
+                    return 0;
+                }
+                """, StandardCharsets.UTF_8);
+        Path consumerBin = tmp.resolve("consumer_bin");
+        runCmd("g++", "-O2", "-std=c++20", "-Wall", "-Wextra", "-Werror",
+                "-I" + cppIncludeDir, "-I" + batchGenDir,
+                consumerMain.toString(), "-o", consumerBin.toString());
+        runCmd(consumerBin.toString());
     }
 
     private static String buildCppTestHarness() {
