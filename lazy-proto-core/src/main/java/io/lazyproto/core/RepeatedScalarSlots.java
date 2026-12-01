@@ -51,6 +51,7 @@ public final class RepeatedScalarSlots {
         private int count;
         private int[] unknownValues;
         private int unknownCount;
+        private boolean hadDroppedClosedEnums;
         private boolean decoded;
         private boolean dirty;
 
@@ -67,6 +68,7 @@ public final class RepeatedScalarSlots {
             chunkCount = 0;
             count = 0;
             unknownCount = 0;
+            hadDroppedClosedEnums = false;
             decoded = false;
             dirty = false;
         }
@@ -106,7 +108,25 @@ public final class RepeatedScalarSlots {
         }
 
         public boolean clear(WireTape tape) {
+            if (closedEnumFilter != null && preserveUnknownClosedEnums && chunkCount > 0) {
+                ensureDecoded(tape, KIND_INT32);
+                count = 0;
+                dirty = true;
+                if (unknownCount > 0) {
+                    for (int i = 0; i < chunkCount - 1; i++) {
+                        tape.setFlags(chunkTapeIdx[i], WireTape.FLAG_SHADOWED);
+                    }
+                    tape.setFlags(chunkTapeIdx[chunkCount - 1], WireTape.FLAG_DIRTY_VAR_SIZE);
+                    return true; // had wire chunks -> keep splice path to emit preserved unknowns
+                }
+                for (int i = 0; i < chunkCount; i++) {
+                    tape.setFlags(chunkTapeIdx[i], WireTape.FLAG_DELETED);
+                }
+                return true; // had wire chunks -> deleted
+            }
             count = 0;
+            unknownCount = 0;
+            hadDroppedClosedEnums = false;
             decoded = true;
             dirty = true;
             if (chunkCount > 0) {
@@ -118,14 +138,28 @@ public final class RepeatedScalarSlots {
             return false;
         }
 
+        /**
+         * For {@code unknown_fields=drop} on proto2 repeated closed enums: decodes wire chunks and,
+         * if any undeclared enum values were filtered out, marks raw chunks dirty/deleted so
+         * serialization re-emits only declared values instead of passing through original bytes.
+         */
+        public boolean stripUnknownClosedEnums(WireTape tape) {
+            if (closedEnumFilter == null || chunkCount == 0 || dirty) return false;
+            ensureDecoded(tape, KIND_INT32);
+            if (!hadDroppedClosedEnums) return false;
+            markDirty(tape);
+            return true;
+        }
+
         private boolean markDirty(WireTape tape) {
             dirty = true;
             if (chunkCount > 0) {
                 for (int i = 0; i < chunkCount - 1; i++) {
                     tape.setFlags(chunkTapeIdx[i], WireTape.FLAG_SHADOWED);
                 }
+                boolean hasOutput = count > 0 || (unknownCount > 0 && preserveUnknownClosedEnums);
                 tape.setFlags(chunkTapeIdx[chunkCount - 1],
-                        count == 0 ? WireTape.FLAG_DELETED : WireTape.FLAG_DIRTY_VAR_SIZE);
+                        hasOutput ? WireTape.FLAG_DIRTY_VAR_SIZE : WireTape.FLAG_DELETED);
                 return false; // written in-place in tape
             }
             return true; // needs appendedMask
@@ -135,6 +169,7 @@ public final class RepeatedScalarSlots {
             if (decoded) return;
             count = 0;
             unknownCount = 0;
+            hadDroppedClosedEnums = false;
             byte[] b = tape.buf;
             try {
                 for (int c = 0; c < chunkCount; c++) {
@@ -174,6 +209,7 @@ public final class RepeatedScalarSlots {
             } catch (RuntimeException e) {
                 count = 0;
                 unknownCount = 0;
+                hadDroppedClosedEnums = false;
                 decoded = false;
                 throw e;
             }
@@ -181,6 +217,7 @@ public final class RepeatedScalarSlots {
 
         private void appendDecodedValue(int v) {
             if (closedEnumFilter != null && !closedEnumFilter.test(v)) {
+                hadDroppedClosedEnums = true;
                 if (preserveUnknownClosedEnums) {
                     if (unknownValues == null) unknownValues = new int[4];
                     else if (unknownCount == unknownValues.length) unknownValues = Arrays.copyOf(unknownValues, unknownValues.length << 1);

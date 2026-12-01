@@ -586,7 +586,15 @@ public final class JavaCoreEmitter {
             w.line("if (hasDeleted) notifyParent();");
             for (FieldModel f : mm.fields()) {
                 String c = f.camelName();
-                if (f.cardinality() == Cardinality.SINGULAR && f.type() == FieldType.MESSAGE) {
+                if (f.cardinality() == Cardinality.REPEATED && isClosedEnumField(f)) {
+                    int slot = f.slot();
+                    w.openBlock("if (" + c + "Slot.stripUnknownClosedEnums(tape))");
+                    w.line("hasDeleted = true;");
+                    w.line(stmtClearBit(mm, "sameSizeDirtyMask", slot));
+                    w.line(stmtSetBit(mm, "varSizeDirtyMask", slot));
+                    w.line("notifyParent();");
+                    w.closeBlock();
+                } else if (f.cardinality() == Cardinality.SINGULAR && f.type() == FieldType.MESSAGE) {
                     w.openBlock("if (!" + c + "Cleared && (" + c + "SegCount > 0 || " + exprTestBit(mm, "presentMask", f.slot()) + "))");
                     w.line(c + "().stripUnknownsDeep();");
                     w.closeBlock();

@@ -223,6 +223,116 @@ public class Issue11CompilerRegressionTest {
         }
     }
 
+    @Test
+    @DisplayName("Issue #13-3 & #13-4: Packed closed enum DROP stripping (all paths + nested) and PRESERVE clearE unknown retention")
+    void testIssue13ClosedEnumDropAndPreserveClear(@TempDir Path tmp) throws Exception {
+        String proto = """
+                syntax = "proto2";
+                package issue13.closed;
+                option java_package = "io.lazyproto.test.issue13.closed";
+                option java_multiple_files = true;
+
+                enum E {
+                  ZERO = 0;
+                  ONE = 1;
+                }
+
+                message M {
+                  repeated E e = 1 [packed = true];
+                  optional int32 other = 2;
+                }
+
+                message Wrapper {
+                  optional M child = 1;
+                }
+                """;
+
+        // ---- Issue #13-3: DROP mode ----
+        try (URLClassLoader cl = generateAndCompileJavaCore(tmp.resolve("drop13"), "m.proto", proto,
+                "target=java_core,unknown_fields=drop")) {
+            Class<?> mCls = cl.loadClass("io.lazyproto.test.issue13.closed.M");
+            Class<?> wCls = cl.loadClass("io.lazyproto.test.issue13.closed.Wrapper");
+            byte[] packedWithUnk = new byte[] {0x0A, 0x02, 0x01, 0x63}; // e=[1, 99(unknown)]
+            byte[] expectedClean = new byte[] {0x0A, 0x01, 0x01};       // e=[1]
+
+            // (1) Direct serialize
+            Object m = mCls.getDeclaredConstructor().newInstance();
+            invoke(m, "wrap", new Class<?>[] {byte[].class, int.class, int.class}, packedWithUnk, 0, packedWithUnk.length);
+            assertArrayEquals(expectedClean, (byte[]) invoke(m, "toByteArray"), "Direct serialize must strip packed closed enum 99");
+
+            // (2) Getter first, then serialize
+            invoke(m, "wrap", new Class<?>[] {byte[].class, int.class, int.class}, packedWithUnk, 0, packedWithUnk.length);
+            assertEquals(1, invoke(m, "getECount"));
+            assertEquals(1, invoke(m, "getEValue", new Class<?>[] {int.class}, 0));
+            assertArrayEquals(expectedClean, (byte[]) invoke(m, "toByteArray"), "Getter-then-serialize must strip packed closed enum 99");
+
+            // (3) Modify unrelated field other=7, then serialize
+            invoke(m, "wrap", new Class<?>[] {byte[].class, int.class, int.class}, packedWithUnk, 0, packedWithUnk.length);
+            invoke(m, "setOther", new Class<?>[] {int.class}, 7);
+            assertArrayEquals(new byte[] {0x0A, 0x01, 0x01, 0x10, 0x07}, (byte[]) invoke(m, "toByteArray"),
+                    "Unrelated mutation must still strip packed closed enum 99");
+
+            // (4) Explicit stripUnknownsDeep(), then serialize
+            invoke(m, "wrap", new Class<?>[] {byte[].class, int.class, int.class}, packedWithUnk, 0, packedWithUnk.length);
+            invoke(m, "stripUnknownsDeep");
+            assertArrayEquals(expectedClean, (byte[]) invoke(m, "toByteArray"), "Explicit stripUnknownsDeep must strip packed closed enum 99");
+
+            // (5) All-unknown packed chunk 0a 01 63 -> empty
+            byte[] allUnk = new byte[] {0x0A, 0x01, 0x63};
+            invoke(m, "wrap", new Class<?>[] {byte[].class, int.class, int.class}, allUnk, 0, allUnk.length);
+            assertArrayEquals(new byte[0], (byte[]) invoke(m, "toByteArray"), "All-unknown packed chunk must serialize empty");
+
+            // (6) Nested Wrapper propagation: 0a 04 0a 02 01 63 -> 0a 03 0a 01 01
+            Object w = wCls.getDeclaredConstructor().newInstance();
+            byte[] wrappedWire = new byte[] {0x0A, 0x04, 0x0A, 0x02, 0x01, 0x63};
+            invoke(w, "wrap", new Class<?>[] {byte[].class, int.class, int.class}, wrappedWire, 0, wrappedWire.length);
+            assertArrayEquals(new byte[] {0x0A, 0x03, 0x0A, 0x01, 0x01}, (byte[]) invoke(w, "toByteArray"),
+                    "Nested Wrapper DROP must strip child packed closed enum and propagate dirty state to parent");
+        }
+
+        // ---- Issue #13-4: PRESERVE mode clearE() ----
+        try (URLClassLoader cl = generateAndCompileJavaCore(tmp.resolve("preserve13"), "m.proto", proto,
+                "target=java_core,unknown_fields=preserve")) {
+            Class<?> mCls = cl.loadClass("io.lazyproto.test.issue13.closed.M");
+            byte[] packedWithUnk = new byte[] {0x0A, 0x02, 0x01, 0x63}; // e=[1, 99]
+
+            // (1) Direct clearE() without getter -> unknown 99 preserved as 08 63
+            Object m = mCls.getDeclaredConstructor().newInstance();
+            invoke(m, "wrap", new Class<?>[] {byte[].class, int.class, int.class}, packedWithUnk, 0, packedWithUnk.length);
+            invoke(m, "clearE");
+            assertEquals(0, invoke(m, "getECount"));
+            assertArrayEquals(new byte[] {0x08, 0x63}, (byte[]) invoke(m, "toByteArray"),
+                    "Direct clearE() in PRESERVE mode must retain unknown enum 99 as 08 63");
+
+            // (2) Getter first, then clearE() -> unknown 99 preserved as 08 63
+            invoke(m, "wrap", new Class<?>[] {byte[].class, int.class, int.class}, packedWithUnk, 0, packedWithUnk.length);
+            assertEquals(1, invoke(m, "getECount"));
+            invoke(m, "clearE");
+            assertEquals(0, invoke(m, "getECount"));
+            assertArrayEquals(new byte[] {0x08, 0x63}, (byte[]) invoke(m, "toByteArray"),
+                    "Getter-then-clearE() in PRESERVE mode must retain unknown enum 99 as 08 63");
+
+            // (3) Only known values 0a 02 01 00 -> clearE() produces empty output
+            byte[] onlyKnown = new byte[] {0x0A, 0x02, 0x01, 0x00};
+            invoke(m, "wrap", new Class<?>[] {byte[].class, int.class, int.class}, onlyKnown, 0, onlyKnown.length);
+            invoke(m, "clearE");
+            assertArrayEquals(new byte[0], (byte[]) invoke(m, "toByteArray"),
+                    "clearE() with only known values must serialize empty");
+
+            // (4) Multiple packed + unpacked chunks: 0a 02 01 63 | 08 64 | 0a 02 00 65
+            byte[] multiChunks = new byte[] {0x0A, 0x02, 0x01, 0x63, 0x08, 0x64, 0x0A, 0x02, 0x00, 0x65};
+            invoke(m, "wrap", new Class<?>[] {byte[].class, int.class, int.class}, multiChunks, 0, multiChunks.length);
+            invoke(m, "clearE");
+            byte[] outMulti = (byte[]) invoke(m, "toByteArray");
+            assertTrue(containsSubsequence(outMulti, new byte[] {0x08, 0x63}), "Must retain unknown 99");
+            assertTrue(containsSubsequence(outMulti, new byte[] {0x08, 0x64}), "Must retain unpacked unknown 100");
+            assertTrue(containsSubsequence(outMulti, new byte[] {0x08, 0x65}), "Must retain unknown 101");
+            // Re-wrap: known list must be empty
+            invoke(m, "wrap", new Class<?>[] {byte[].class, int.class, int.class}, outMulti, 0, outMulti.length);
+            assertEquals(0, invoke(m, "getECount"));
+        }
+    }
+
     // =========================================================================
     // Issue #11-8: decodeAllEager() followed by set* / clear* / get*Slice()
     // =========================================================================
