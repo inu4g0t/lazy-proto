@@ -685,6 +685,25 @@ public class LowerLevelFuzzAndRegressionTest {
         OrderEnvelope decCollapsed = OrderEnvelope.parseFrom(multi.toByteArray());
         assertEquals(1, decCollapsed.getItemsCount());
         assertEquals(129, decCollapsed.getItems(0).getQuantity());
+
+        // Issue #11-3: Repeated sub(5) call on split singular submessage under REPEATED_PATCHED must NOT unbind grandchildren
+        // 2a 04 0a 02 08 01 | 2a 02 18 01  -> field 5 (split across 2 records): rec0={f1={f1=1}}, rec1={f3=1}
+        byte[] splitGrand = new byte[] {
+                0x2A, 0x04, 0x0A, 0x02, 0x08, 0x01,
+                0x2A, 0x02, 0x18, 0x01
+        };
+        RawWireView gv = new RawWireView().wrap(splitGrand, 0, splitGrand.length);
+        gv.repeatedSub(5, 0).setInt32(2, 9); // forces field 5 into REPEATED_PATCHED
+        RawWireView child = gv.sub(5);
+        RawWireView grand = child.sub(1);
+        RawWireView childAgain = gv.sub(5); // repeat read of sub(5) under REPEATED_PATCHED must keep the same bound child!
+        assertSame(child, childAgain, "Repeat sub(5) under unchanged REPEATED_PATCHED must return same child view");
+        grand.setInt32(1, 2);               // subsequent grandchild mutation must still propagate to parent!
+        byte[] outBytes = gv.toByteArray();
+        RawWireView verifyGv = new RawWireView().wrap(outBytes, 0, outBytes.length);
+        assertEquals(2, verifyGv.sub(5).sub(1).getInt32(1));
+        assertEquals(9, verifyGv.sub(5).getInt32(2));
+        assertEquals(1, verifyGv.sub(5).getInt32(3));
     }
 
     @Test

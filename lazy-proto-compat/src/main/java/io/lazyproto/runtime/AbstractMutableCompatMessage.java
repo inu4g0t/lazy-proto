@@ -14,6 +14,7 @@ import com.google.protobuf.UnknownFieldSet;
 import com.google.protobuf.UnsafeByteOperations;
 import io.lazyproto.wire.Utf8Slice;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -76,6 +77,13 @@ public abstract class AbstractMutableCompatMessage<Self extends AbstractMutableC
     public abstract void validateDeep();
 
     protected abstract Self newEmptyInstance();
+
+    /**
+     * Merges fields from another {@link MessageLite} following Protobuf Message merge semantics
+     * (distinct from raw wire concatenation: proto3 default scalars in {@code other} do NOT
+     * overwrite existing non-default values, submessages merge recursively, repeated fields append).
+     */
+    protected abstract void mergeFromTypedMessage(MessageLite other);
 
     // ==================== Unified Message + Builder Lifecycle (Zero Alloc) ====================
 
@@ -162,8 +170,12 @@ public abstract class AbstractMutableCompatMessage<Self extends AbstractMutableC
         if (data.isEmpty()) {
             return self();
         }
-        sliceExtractor.extract(data);
-        return mergeFrom(sliceExtractor.buf, sliceExtractor.off, sliceExtractor.len);
+        try {
+            sliceExtractor.extract(data);
+            return mergeFrom(sliceExtractor.buf, sliceExtractor.off, sliceExtractor.len);
+        } finally {
+            sliceExtractor.clear();
+        }
     }
 
     @Override
@@ -179,21 +191,31 @@ public abstract class AbstractMutableCompatMessage<Self extends AbstractMutableC
 
     @Override
     public Self mergeFrom(MessageLite other) {
+        if (other == null) {
+            throw new NullPointerException("Cannot mergeFrom(null)");
+        }
         if (other == this) {
+            Self snapshot = clone();
+            mergeFromTypedMessage(snapshot);
             return self();
         }
-        byte[] bytes = other.toByteArray();
-        try {
-            return mergeFrom(bytes, 0, bytes.length);
-        } catch (InvalidProtocolBufferException e) {
-            throw new IllegalArgumentException(e);
-        }
+        mergeFromTypedMessage(other);
+        return self();
     }
 
     @Override
     public Self mergeFrom(CodedInputStream input) throws IOException {
-        byte[] bytes = input.readRawBytes(input.getBytesUntilLimit());
+        int remaining = input.getBytesUntilLimit();
+        byte[] bytes = remaining >= 0 ? input.readRawBytes(remaining) : readAllFromCodedInput(input);
         return mergeFrom(bytes, 0, bytes.length);
+    }
+
+    private static byte[] readAllFromCodedInput(CodedInputStream input) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(256);
+        while (!input.isAtEnd()) {
+            out.write(input.readRawByte());
+        }
+        return out.toByteArray();
     }
 
     @Override
@@ -427,8 +449,12 @@ public abstract class AbstractMutableCompatMessage<Self extends AbstractMutableC
             consumer.accept(EMPTY_BYTES, 0, 0);
             return;
         }
-        sliceExtractor.extract(bs);
-        consumer.accept(sliceExtractor.buf, sliceExtractor.off, sliceExtractor.len);
+        try {
+            sliceExtractor.extract(bs);
+            consumer.accept(sliceExtractor.buf, sliceExtractor.off, sliceExtractor.len);
+        } finally {
+            sliceExtractor.clear();
+        }
     }
 
     private static final byte[] EMPTY_BYTES = new byte[0];
@@ -443,6 +469,13 @@ public abstract class AbstractMutableCompatMessage<Self extends AbstractMutableC
         int off;
         int len;
         private ByteString source;
+
+        void clear() {
+            this.buf = null;
+            this.off = 0;
+            this.len = 0;
+            this.source = null;
+        }
 
         void extract(ByteString bs) {
             this.buf = null;

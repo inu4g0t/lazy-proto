@@ -6,6 +6,7 @@ import io.lazyproto.wire.WireReader;
 import io.lazyproto.wire.WireWriter;
 
 import java.util.Arrays;
+import java.util.function.IntPredicate;
 
 /**
  * Reusable, zero-allocation-on-reuse lazy repeated field slots for generated Java Core messages.
@@ -42,16 +43,30 @@ public final class RepeatedScalarSlots {
     // ==================== Reusable Int / Enum Repeated Slot ====================
 
     public static final class IntSlot {
+        private final IntPredicate closedEnumFilter;
+        private final boolean preserveUnknownClosedEnums;
         private int[] chunkTapeIdx = new int[4];
         private int chunkCount;
         private int[] values = new int[8];
         private int count;
+        private int[] unknownValues;
+        private int unknownCount;
         private boolean decoded;
         private boolean dirty;
+
+        public IntSlot() {
+            this(null, true);
+        }
+
+        public IntSlot(IntPredicate closedEnumFilter, boolean preserveUnknownClosedEnums) {
+            this.closedEnumFilter = closedEnumFilter;
+            this.preserveUnknownClosedEnums = preserveUnknownClosedEnums;
+        }
 
         public void reset() {
             chunkCount = 0;
             count = 0;
+            unknownCount = 0;
             decoded = false;
             dirty = false;
         }
@@ -118,67 +133,99 @@ public final class RepeatedScalarSlots {
 
         public void ensureDecoded(WireTape tape, int kind) {
             if (decoded) return;
-            decoded = true;
             count = 0;
+            unknownCount = 0;
             byte[] b = tape.buf;
-            for (int c = 0; c < chunkCount; c++) {
-                int idx = chunkTapeIdx[c];
-                int wt = tape.wireType(idx);
-                int off = tape.valueOffset(idx);
-                int end = tape.recordEnd(idx);
-                if (wt == WireFormat.WIRETYPE_LENGTH_DELIMITED) {
-                    if (kind == KIND_FIXED32 || kind == KIND_SFIXED32) {
-                        int len = end - off;
-                        if ((len & 3) != 0) throw new IllegalArgumentException("Truncated packed fixed32");
-                        ensureValCap(count + (len >>> 2));
-                        for (int p = off; p < end; p += 4) {
-                            values[count++] = WireReader.readFixed32At(b, p);
+            try {
+                for (int c = 0; c < chunkCount; c++) {
+                    int idx = chunkTapeIdx[c];
+                    int wt = tape.wireType(idx);
+                    int off = tape.valueOffset(idx);
+                    int end = tape.recordEnd(idx);
+                    if (wt == WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                        if (kind == KIND_FIXED32 || kind == KIND_SFIXED32) {
+                            int len = end - off;
+                            if ((len & 3) != 0) throw new IllegalArgumentException("Truncated packed fixed32");
+                            ensureValCap(count + (len >>> 2));
+                            for (int p = off; p < end; p += 4) {
+                                values[count++] = WireReader.readFixed32At(b, p);
+                            }
+                        } else {
+                            int p = off;
+                            while (p < end) {
+                                int next = WireReader.skipVarintSWAR(b, p, end);
+                                int v = (kind == KIND_SINT32)
+                                        ? WireReader.readZigZag32At(b, p)
+                                        : WireReader.readVarint32At(b, p);
+                                appendDecodedValue(v);
+                                p = next;
+                            }
                         }
                     } else {
-                        int p = off;
-                        while (p < end) {
-                            int next = WireReader.skipVarintSWAR(b, p, end);
-                            int v = (kind == KIND_SINT32)
-                                    ? WireReader.readZigZag32At(b, p)
-                                    : WireReader.readVarint32At(b, p);
-                            appendValue(v);
-                            p = next;
-                        }
+                        int v = switch (kind) {
+                            case KIND_FIXED32, KIND_SFIXED32 -> WireReader.readFixed32At(b, off);
+                            case KIND_SINT32 -> WireReader.readZigZag32At(b, off);
+                            default -> WireReader.readVarint32At(b, off);
+                        };
+                        appendDecodedValue(v);
                     }
-                } else {
-                    int v = switch (kind) {
-                        case KIND_FIXED32, KIND_SFIXED32 -> WireReader.readFixed32At(b, off);
-                        case KIND_SINT32 -> WireReader.readZigZag32At(b, off);
-                        default -> WireReader.readVarint32At(b, off);
-                    };
-                    appendValue(v);
                 }
+                decoded = true;
+            } catch (RuntimeException e) {
+                count = 0;
+                unknownCount = 0;
+                decoded = false;
+                throw e;
             }
+        }
+
+        private void appendDecodedValue(int v) {
+            if (closedEnumFilter != null && !closedEnumFilter.test(v)) {
+                if (preserveUnknownClosedEnums) {
+                    if (unknownValues == null) unknownValues = new int[4];
+                    else if (unknownCount == unknownValues.length) unknownValues = Arrays.copyOf(unknownValues, unknownValues.length << 1);
+                    unknownValues[unknownCount++] = v;
+                }
+                return;
+            }
+            appendValue(v);
         }
 
         public int computeSerializedSize(int tagSize, boolean packed, int kind) {
-            if (count == 0) return 0;
-            int payload = computePayloadSize(kind);
-            if (packed) {
-                return tagSize + WireWriter.uint32Size(payload) + payload;
+            int sz = 0;
+            if (count > 0) {
+                int payload = computePayloadSize(kind);
+                sz += packed ? (tagSize + WireWriter.uint32Size(payload) + payload) : (count * tagSize + payload);
             }
-            return count * tagSize + payload;
+            if (unknownCount > 0 && preserveUnknownClosedEnums) {
+                for (int i = 0; i < unknownCount; i++) {
+                    sz += tagSize + WireWriter.varint32Size(unknownValues[i]);
+                }
+            }
+            return sz;
         }
 
         public void writeTo(WireWriter w, int fieldNumber, boolean packed, int kind) {
-            if (count == 0) return;
-            if (packed) {
-                int payload = computePayloadSize(kind);
-                w.writeTag(fieldNumber, WireFormat.WIRETYPE_LENGTH_DELIMITED);
-                w.writeUInt32(payload);
-                for (int i = 0; i < count; i++) {
-                    writeElement(w, kind, values[i]);
+            if (count > 0) {
+                if (packed) {
+                    int payload = computePayloadSize(kind);
+                    w.writeTag(fieldNumber, WireFormat.WIRETYPE_LENGTH_DELIMITED);
+                    w.writeUInt32(payload);
+                    for (int i = 0; i < count; i++) {
+                        writeElement(w, kind, values[i]);
+                    }
+                } else {
+                    int wt = elementWireType(kind);
+                    for (int i = 0; i < count; i++) {
+                        w.writeTag(fieldNumber, wt);
+                        writeElement(w, kind, values[i]);
+                    }
                 }
-            } else {
-                int wt = elementWireType(kind);
-                for (int i = 0; i < count; i++) {
-                    w.writeTag(fieldNumber, wt);
-                    writeElement(w, kind, values[i]);
+            }
+            if (unknownCount > 0 && preserveUnknownClosedEnums) {
+                for (int i = 0; i < unknownCount; i++) {
+                    w.writeTag(fieldNumber, WireFormat.WIRETYPE_VARINT);
+                    w.writeVarint32(unknownValues[i]);
                 }
             }
         }
@@ -298,41 +345,47 @@ public final class RepeatedScalarSlots {
 
         public void ensureDecoded(WireTape tape, int kind) {
             if (decoded) return;
-            decoded = true;
             count = 0;
             byte[] b = tape.buf;
-            for (int c = 0; c < chunkCount; c++) {
-                int idx = chunkTapeIdx[c];
-                int wt = tape.wireType(idx);
-                int off = tape.valueOffset(idx);
-                int end = tape.recordEnd(idx);
-                if (wt == WireFormat.WIRETYPE_LENGTH_DELIMITED) {
-                    if (kind == KIND_FIXED64 || kind == KIND_SFIXED64) {
-                        int len = end - off;
-                        if ((len & 7) != 0) throw new IllegalArgumentException("Truncated packed fixed64");
-                        ensureValCap(count + (len >>> 3));
-                        for (int p = off; p < end; p += 8) {
-                            values[count++] = WireReader.readFixed64At(b, p);
+            try {
+                for (int c = 0; c < chunkCount; c++) {
+                    int idx = chunkTapeIdx[c];
+                    int wt = tape.wireType(idx);
+                    int off = tape.valueOffset(idx);
+                    int end = tape.recordEnd(idx);
+                    if (wt == WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                        if (kind == KIND_FIXED64 || kind == KIND_SFIXED64) {
+                            int len = end - off;
+                            if ((len & 7) != 0) throw new IllegalArgumentException("Truncated packed fixed64");
+                            ensureValCap(count + (len >>> 3));
+                            for (int p = off; p < end; p += 8) {
+                                values[count++] = WireReader.readFixed64At(b, p);
+                            }
+                        } else {
+                            int p = off;
+                            while (p < end) {
+                                int next = WireReader.skipVarintSWAR(b, p, end);
+                                long v = (kind == KIND_SINT64)
+                                        ? WireReader.readZigZag64At(b, p)
+                                        : WireReader.readVarint64At(b, p);
+                                appendValue(v);
+                                p = next;
+                            }
                         }
                     } else {
-                        int p = off;
-                        while (p < end) {
-                            int next = WireReader.skipVarintSWAR(b, p, end);
-                            long v = (kind == KIND_SINT64)
-                                    ? WireReader.readZigZag64At(b, p)
-                                    : WireReader.readVarint64At(b, p);
-                            appendValue(v);
-                            p = next;
-                        }
+                        long v = switch (kind) {
+                            case KIND_FIXED64, KIND_SFIXED64 -> WireReader.readFixed64At(b, off);
+                            case KIND_SINT64 -> WireReader.readZigZag64At(b, off);
+                            default -> WireReader.readVarint64At(b, off);
+                        };
+                        appendValue(v);
                     }
-                } else {
-                    long v = switch (kind) {
-                        case KIND_FIXED64, KIND_SFIXED64 -> WireReader.readFixed64At(b, off);
-                        case KIND_SINT64 -> WireReader.readZigZag64At(b, off);
-                        default -> WireReader.readVarint64At(b, off);
-                    };
-                    appendValue(v);
                 }
+                decoded = true;
+            } catch (RuntimeException e) {
+                count = 0;
+                decoded = false;
+                throw e;
             }
         }
 
@@ -476,25 +529,31 @@ public final class RepeatedScalarSlots {
 
         public void ensureDecoded(WireTape tape) {
             if (decoded) return;
-            decoded = true;
             count = 0;
             byte[] b = tape.buf;
-            for (int c = 0; c < chunkCount; c++) {
-                int idx = chunkTapeIdx[c];
-                int off = tape.valueOffset(idx);
-                int end = tape.recordEnd(idx);
-                if (tape.wireType(idx) == WireFormat.WIRETYPE_LENGTH_DELIMITED) {
-                    int len = end - off;
-                    if ((len & 3) != 0) throw new IllegalArgumentException("Truncated packed float");
-                    int needed = count + (len >>> 2);
-                    if (needed > values.length) values = Arrays.copyOf(values, Math.max(needed, values.length << 1));
-                    for (int p = off; p < end; p += 4) {
-                        values[count++] = WireReader.readFloatAt(b, p);
+            try {
+                for (int c = 0; c < chunkCount; c++) {
+                    int idx = chunkTapeIdx[c];
+                    int off = tape.valueOffset(idx);
+                    int end = tape.recordEnd(idx);
+                    if (tape.wireType(idx) == WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                        int len = end - off;
+                        if ((len & 3) != 0) throw new IllegalArgumentException("Truncated packed float");
+                        int needed = count + (len >>> 2);
+                        if (needed > values.length) values = Arrays.copyOf(values, Math.max(needed, values.length << 1));
+                        for (int p = off; p < end; p += 4) {
+                            values[count++] = WireReader.readFloatAt(b, p);
+                        }
+                    } else {
+                        if (count == values.length) values = Arrays.copyOf(values, values.length << 1);
+                        values[count++] = WireReader.readFloatAt(b, off);
                     }
-                } else {
-                    if (count == values.length) values = Arrays.copyOf(values, values.length << 1);
-                    values[count++] = WireReader.readFloatAt(b, off);
                 }
+                decoded = true;
+            } catch (RuntimeException e) {
+                count = 0;
+                decoded = false;
+                throw e;
             }
         }
 
@@ -599,25 +658,31 @@ public final class RepeatedScalarSlots {
 
         public void ensureDecoded(WireTape tape) {
             if (decoded) return;
-            decoded = true;
             count = 0;
             byte[] b = tape.buf;
-            for (int c = 0; c < chunkCount; c++) {
-                int idx = chunkTapeIdx[c];
-                int off = tape.valueOffset(idx);
-                int end = tape.recordEnd(idx);
-                if (tape.wireType(idx) == WireFormat.WIRETYPE_LENGTH_DELIMITED) {
-                    int len = end - off;
-                    if ((len & 7) != 0) throw new IllegalArgumentException("Truncated packed double");
-                    int needed = count + (len >>> 3);
-                    if (needed > values.length) values = Arrays.copyOf(values, Math.max(needed, values.length << 1));
-                    for (int p = off; p < end; p += 8) {
-                        values[count++] = WireReader.readDoubleAt(b, p);
+            try {
+                for (int c = 0; c < chunkCount; c++) {
+                    int idx = chunkTapeIdx[c];
+                    int off = tape.valueOffset(idx);
+                    int end = tape.recordEnd(idx);
+                    if (tape.wireType(idx) == WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                        int len = end - off;
+                        if ((len & 7) != 0) throw new IllegalArgumentException("Truncated packed double");
+                        int needed = count + (len >>> 3);
+                        if (needed > values.length) values = Arrays.copyOf(values, Math.max(needed, values.length << 1));
+                        for (int p = off; p < end; p += 8) {
+                            values[count++] = WireReader.readDoubleAt(b, p);
+                        }
+                    } else {
+                        if (count == values.length) values = Arrays.copyOf(values, values.length << 1);
+                        values[count++] = WireReader.readDoubleAt(b, off);
                     }
-                } else {
-                    if (count == values.length) values = Arrays.copyOf(values, values.length << 1);
-                    values[count++] = WireReader.readDoubleAt(b, off);
                 }
+                decoded = true;
+            } catch (RuntimeException e) {
+                count = 0;
+                decoded = false;
+                throw e;
             }
         }
 
@@ -722,25 +787,31 @@ public final class RepeatedScalarSlots {
 
         public void ensureDecoded(WireTape tape) {
             if (decoded) return;
-            decoded = true;
             count = 0;
             byte[] b = tape.buf;
-            for (int c = 0; c < chunkCount; c++) {
-                int idx = chunkTapeIdx[c];
-                int off = tape.valueOffset(idx);
-                int end = tape.recordEnd(idx);
-                if (tape.wireType(idx) == WireFormat.WIRETYPE_LENGTH_DELIMITED) {
-                    int p = off;
-                    while (p < end) {
-                        int next = WireReader.skipVarintSWAR(b, p, end);
+            try {
+                for (int c = 0; c < chunkCount; c++) {
+                    int idx = chunkTapeIdx[c];
+                    int off = tape.valueOffset(idx);
+                    int end = tape.recordEnd(idx);
+                    if (tape.wireType(idx) == WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                        int p = off;
+                        while (p < end) {
+                            int next = WireReader.skipVarintSWAR(b, p, end);
+                            if (count == values.length) values = Arrays.copyOf(values, values.length << 1);
+                            values[count++] = WireReader.readBoolAt(b, p);
+                            p = next;
+                        }
+                    } else {
                         if (count == values.length) values = Arrays.copyOf(values, values.length << 1);
-                        values[count++] = WireReader.readBoolAt(b, p);
-                        p = next;
+                        values[count++] = WireReader.readBoolAt(b, off);
                     }
-                } else {
-                    if (count == values.length) values = Arrays.copyOf(values, values.length << 1);
-                    values[count++] = WireReader.readBoolAt(b, off);
                 }
+                decoded = true;
+            } catch (RuntimeException e) {
+                count = 0;
+                decoded = false;
+                throw e;
             }
         }
 

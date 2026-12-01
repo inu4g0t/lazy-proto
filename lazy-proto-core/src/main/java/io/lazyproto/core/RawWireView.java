@@ -62,6 +62,8 @@ public final class RawWireView {
         RawWireView[] repSubViews;
         int[] repSubEpochs;
         int repDirtyCount;
+        int fieldVersion;
+        int subViewFieldVersion = -1;
 
         void addRepTape(int tapeIdx) {
             if (repTapeIdx == null) repTapeIdx = new int[4];
@@ -140,6 +142,8 @@ public final class RawWireView {
                 s.subView.parent = null;
             }
             s.subViewEpoch = -1;
+            s.fieldVersion = 0;
+            s.subViewFieldVersion = -1;
             if (s.repSubViews != null && s.repCount > 0) {
                 for (int r = 0; r < s.repCount; r++) {
                     if (s.repSubViews[r] != null) {
@@ -395,7 +399,9 @@ public final class RawWireView {
             if (active0 != null) return active0;
         }
         if (fc.subView == null) fc.subView = new RawWireView(arena);
-        if (fc.subViewEpoch != this.wrapEpoch || fc.state == FieldState.REPEATED_PATCHED) {
+        boolean needRebuild = fc.subViewEpoch != this.wrapEpoch
+                || (fc.state == FieldState.REPEATED_PATCHED && fc.subViewFieldVersion != fc.fieldVersion);
+        if (needRebuild) {
             RawWireView child = fc.subView;
             // Clear parent temporarily so internal bind-wrap does not mark parent dirty!
             child.parent = null;
@@ -461,6 +467,7 @@ public final class RawWireView {
             child.parentFieldNumber = fn;
             child.parentRepIdx = -1;
             fc.subViewEpoch = this.wrapEpoch;
+            fc.subViewFieldVersion = fc.fieldVersion;
             if (fc.state != FieldState.SCALAR_OVERRIDE && fc.state != FieldState.REPEATED_PATCHED) {
                 fc.kind = KIND_SUBVIEW;
                 fc.decoded = true;
@@ -763,6 +770,7 @@ public final class RawWireView {
         contentVersion++;
         FieldSlot fc = findOrCreateSlot(fn);
         if (repIdx >= 0) {
+            fc.fieldVersion++;
             if (fc.state != FieldState.REPEATED_PATCHED) {
                 leaveCurrentState(fc, false, true);
                 fc.state = FieldState.REPEATED_PATCHED;

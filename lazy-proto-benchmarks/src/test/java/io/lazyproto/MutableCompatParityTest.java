@@ -148,4 +148,117 @@ public class MutableCompatParityTest {
         MutableUserProfile u = MutableUserProfile.newBuilder().setUserId(7L).setCity("SZ").setVipLevel(5).build();
         assertEquals("SZ", MutableUserProfile.parseFrom(u.toByteArray()).getCity());
     }
+
+    @Test
+    @DisplayName("Issue #11-1, #11-2, #11-4, #11-5: Bound child reset, view aliasing, mergeFrom semantics, and GC pinning")
+    void testIssue11RuntimeRegressions() throws Exception {
+        // Issue #1: exact repro bytes -> user.user_id=11, user.city="OLD", item[0].sku="SKU", item[0].qty=1
+        byte[] parentBytes = hex("080718032a07080b12034f4c443209080d1203534b551801");
+        byte[] cityNewBytes = io.lazyproto.bench.proto.UserProfile.newBuilder().setCity("NEW").build().toByteArray();
+
+        for (boolean preCache : new boolean[] {false, true}) {
+            // (a) user.clear()
+            MutableOrderEnvelope m1 = MutableOrderEnvelope.parseFrom(parentBytes);
+            if (preCache) m1.cachedEncodedView();
+            m1.getUserBuilder().clear();
+            OrderEnvelope d1 = OrderEnvelope.parseFrom(m1.toByteArray());
+            assertTrue(d1.hasUser());
+            assertEquals(0L, d1.getUser().getUserId());
+            assertEquals("", d1.getUser().getCity());
+            assertArrayEquals(m1.toByteArray(), m1.copyEncodedBytes());
+
+            // (b) user.mergeFrom(city="NEW")
+            MutableOrderEnvelope m2 = MutableOrderEnvelope.parseFrom(parentBytes);
+            if (preCache) m2.cachedEncodedView();
+            m2.getUserBuilder().mergeFrom(cityNewBytes);
+            OrderEnvelope d2 = OrderEnvelope.parseFrom(m2.toByteArray());
+            assertEquals(11L, d2.getUser().getUserId());
+            assertEquals("NEW", d2.getUser().getCity());
+            assertArrayEquals(m2.toByteArray(), m2.copyEncodedBytes());
+
+            // (c) user.reuse(city="NEW")
+            MutableOrderEnvelope m3 = MutableOrderEnvelope.parseFrom(parentBytes);
+            if (preCache) m3.cachedEncodedView();
+            m3.getUserBuilder().reuse(cityNewBytes);
+            OrderEnvelope d3 = OrderEnvelope.parseFrom(m3.toByteArray());
+            assertEquals(0L, d3.getUser().getUserId());
+            assertEquals("NEW", d3.getUser().getCity());
+            assertArrayEquals(m3.toByteArray(), m3.copyEncodedBytes());
+
+            // (d) items[0].clear()
+            MutableOrderEnvelope m4 = MutableOrderEnvelope.parseFrom(parentBytes);
+            if (preCache) m4.cachedEncodedView();
+            m4.getItemsBuilder(0).clear();
+            OrderEnvelope d4 = OrderEnvelope.parseFrom(m4.toByteArray());
+            assertEquals(1, d4.getItemsCount());
+            assertEquals("", d4.getItems(0).getSku());
+            assertEquals(0, d4.getItems(0).getQuantity());
+            assertArrayEquals(m4.toByteArray(), m4.copyEncodedBytes());
+        }
+
+        // Core RawOrderEnvelope public child wrap/initScratch also updates parent
+        io.lazyproto.core.RawOrderEnvelope raw = new io.lazyproto.core.RawOrderEnvelope().wrap(parentBytes, 0, parentBytes.length);
+        raw.cachedEncodedView();
+        raw.user().wrap(new byte[] {8, 2}, 0, 2);
+        OrderEnvelope dRaw = OrderEnvelope.parseFrom(raw.copyEncodedBytes());
+        assertEquals(2L, dRaw.getUser().getUserId());
+        assertEquals("", dRaw.getUser().getCity());
+
+        // Issue #2: cachedEncodedView() on submessages must NOT be clobbered by getCityBytes()/getSkuBytes()
+        MutableUserProfile up = MutableUserProfile.newBuilder().setUserId(11L).setCity("CITY").setVipLevel(3).build();
+        Utf8Slice uView = up.cachedEncodedView();
+        byte[] uExpected = java.util.Arrays.copyOfRange(uView.array(), uView.offset(), uView.offset() + uView.length());
+        assertEquals("CITY", up.getCityBytes().toStringUtf8());
+        assertArrayEquals(uExpected, java.util.Arrays.copyOfRange(uView.array(), uView.offset(), uView.offset() + uView.length()));
+
+        MutableOrderEnvelope mItem = MutableOrderEnvelope.parseFrom(parentBytes);
+        Utf8Slice iView = mItem.getItems(0).cachedEncodedView();
+        byte[] iExpected = java.util.Arrays.copyOfRange(iView.array(), iView.offset(), iView.offset() + iView.length());
+        assertEquals("SKU", mItem.getItems(0).getSkuBytes().toStringUtf8());
+        assertArrayEquals(iExpected, java.util.Arrays.copyOfRange(iView.array(), iView.offset(), iView.offset() + iView.length()));
+
+        // Issue #4a: CodedInputStream.newInstance(byte[]) without explicit limit (getBytesUntilLimit() == -1)
+        byte[] status7 = new byte[] {0x18, 0x07};
+        MutableOrderEnvelope mCis = MutableOrderEnvelope.newBuilder();
+        mCis.mergeFrom(com.google.protobuf.CodedInputStream.newInstance(status7));
+        assertEquals(7, mCis.getStatus());
+
+        // Issue #4b: mergeFrom(Message) with explicit zero on wire (0x18 0x00) must NOT overwrite status=7
+        MutableOrderEnvelope zeroSrc = MutableOrderEnvelope.parseFrom(new byte[] {0x18, 0x00});
+        mCis.mergeFrom((Message) zeroSrc);
+        assertEquals(7, mCis.getStatus());
+        assertEquals(7, OrderEnvelope.parseFrom(mCis.toByteArray()).getStatus());
+
+        // Issue #4c: self-merge duplicates repeated items (matching official protobuf-java)
+        MutableOrderEnvelope mSelf = MutableOrderEnvelope.parseFrom(parentBytes);
+        assertEquals(1, mSelf.getItemsCount());
+        mSelf.mergeFrom((Message) mSelf);
+        assertEquals(2, mSelf.getItemsCount());
+        OrderEnvelope dSelf = OrderEnvelope.parseFrom(mSelf.toByteArray());
+        assertEquals(2, dSelf.getItemsCount());
+        assertEquals("SKU", dSelf.getItems(0).getSku());
+        assertEquals("SKU", dSelf.getItems(1).getSku());
+
+        // Issue #5: sliceExtractor must not retain historical large backing array after clear() / small reuse()
+        byte[] bigPayload = new byte[65536];
+        ByteString bigWire = OrderEnvelope.newBuilder().setPayload(ByteString.copyFrom(bigPayload)).build().toByteString();
+        MutableOrderEnvelope mPin = MutableOrderEnvelope.newBuilder();
+        mPin.mergeFrom(bigWire);
+        assertEquals(65536, mPin.getPayloadLength());
+        mPin.clear();
+        java.lang.reflect.Field extField = io.lazyproto.runtime.AbstractMutableCompatMessage.class.getDeclaredField("sliceExtractor");
+        extField.setAccessible(true);
+        Object ext = extField.get(mPin);
+        java.lang.reflect.Field bufField = ext.getClass().getDeclaredField("buf");
+        bufField.setAccessible(true);
+        assertNull(bufField.get(ext), "sliceExtractor must clear buf reference immediately after extraction");
+    }
+
+    private static byte[] hex(String s) {
+        byte[] out = new byte[s.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = (byte) Integer.parseInt(s.substring(i * 2, i * 2 + 2), 16);
+        }
+        return out;
+    }
 }

@@ -164,6 +164,40 @@ public final class RawOrderEnvelope {
         return (presentMask & BIT_USER) != 0;
     }
 
+    /** Extracts raw bytes of any unknown (or wire-type-mismatched) fields from the scanned tape. */
+    public byte[] extractUnknownFieldsBytes() {
+        ensureScanned();
+        int total = 0;
+        for (int i = 0; i < tape.tapeCount; i++) {
+            if (isUnknownRecord(i)) {
+                total += tape.recordEnd(i) - tape.tagOffset(i);
+            }
+        }
+        if (total == 0) return WireTape.EMPTY_BYTES;
+        byte[] out = new byte[total];
+        int pos = 0;
+        for (int i = 0; i < tape.tapeCount; i++) {
+            if (isUnknownRecord(i)) {
+                int off = tape.tagOffset(i);
+                int len = tape.recordEnd(i) - off;
+                System.arraycopy(tape.buf, off, out, pos, len);
+                pos += len;
+            }
+        }
+        return out;
+    }
+
+    private boolean isUnknownRecord(int tapeIdx) {
+        int fn = tape.fieldNumber(tapeIdx);
+        int wt = tape.wireType(tapeIdx);
+        return switch (fn) {
+            case 1, 3, 10 -> wt != WireFormat.WIRETYPE_VARINT;
+            case 4 -> wt != WireFormat.WIRETYPE_FIXED64;
+            case 2, 5, 6, 7, 8, 9 -> wt != WireFormat.WIRETYPE_LENGTH_DELIMITED;
+            default -> true;
+        };
+    }
+
     public boolean isClean() {
         return !tape.multiSegment && (sameSizeDirtyMask | varSizeDirtyMask | appendedMask) == 0 && !hasDeleted;
     }
@@ -304,9 +338,9 @@ public final class RawOrderEnvelope {
                 user.wrapMultiSegments(tape, userSegTapeIdx, userSegCount);
             } else if (userSegCount == 1) {
                 int idx = userSegTapeIdx[0];
-                user.wrap(tape.buf, tape.valueOffset(idx), tape.valueLength(idx));
+                user.wrapInternal(tape.buf, tape.valueOffset(idx), tape.valueLength(idx));
             } else {
-                user.initScratch();
+                user.initScratchInternal();
             }
             decodedMask |= BIT_USER;
         }
@@ -336,7 +370,7 @@ public final class RawOrderEnvelope {
         if (item == null) {
             int tIdx = itemTapeIdx[index];
             item = borrowItem(index);
-            item.wrap(tape.buf, tape.valueOffset(tIdx), tape.valueLength(tIdx));
+            item.wrapInternal(tape.buf, tape.valueOffset(tIdx), tape.valueLength(tIdx));
             activeItems[index] = item;
         }
         return item;
@@ -561,7 +595,7 @@ public final class RawOrderEnvelope {
         ensureScanned();
         int logicalIdx = itemCount + appendedItemCount;
         RawLineItem item = borrowItem(logicalIdx);
-        item.initScratch();
+        item.initScratchInternal();
         if (appendedItemCount == appendedItems.length) {
             appendedItems = Arrays.copyOf(appendedItems, appendedItems.length << 1);
         }
@@ -611,7 +645,7 @@ public final class RawOrderEnvelope {
         contentVersion++;
         presentMask |= BIT_USER;
         if (userSegCount > 0) {
-            if (userSegCount == 1 && user.isSameSizeDirtyOnly()) {
+            if (!user.replaced && userSegCount == 1 && user.isSameSizeDirtyOnly()) {
                 tape.setFlags(userSegTapeIdx[0], WireTape.FLAG_DIRTY_SAME_SIZE);
                 sameSizeDirtyMask |= BIT_USER;
                 varSizeDirtyMask &= ~BIT_USER;
@@ -636,7 +670,9 @@ public final class RawOrderEnvelope {
         if (itemIdx >= itemCount) return;
         RawLineItem item = activeItems[itemIdx];
         byte oldState = activeItemStates[itemIdx];
-        byte newState = item.isClean() ? (byte) 0 : (item.isSameSizeDirtyOnly() ? (byte) 1 : (byte) 2);
+        byte newState = (!item.replaced && item.isClean())
+                ? (byte) 0
+                : ((!item.replaced && item.isSameSizeDirtyOnly()) ? (byte) 1 : (byte) 2);
         if (oldState == 1) sameSizeItemCount--;
         else if (oldState == 2) varSizeItemCount--;
         activeItemStates[itemIdx] = newState;
@@ -930,6 +966,7 @@ public final class RawOrderEnvelope {
         private long emailArenaHandle;
         private boolean emailInArena;
         private WireWriter cachedWriter;
+        boolean replaced;
 
         public RawUserProfile() {
             this(null);
@@ -941,9 +978,19 @@ public final class RawOrderEnvelope {
             Arrays.fill(slotTapeIdx, -1);
         }
 
+        void wrapInternal(byte[] buf, int off, int len) {
+            tape.reset(buf, off, len);
+            resetLocal();
+            replaced = false;
+        }
+
         public RawUserProfile wrap(byte[] buf, int off, int len) {
             tape.reset(buf, off, len);
             resetLocal();
+            if (parent != null) {
+                replaced = true;
+                parent.onUserMutated();
+            }
             return this;
         }
 
@@ -952,6 +999,7 @@ public final class RawOrderEnvelope {
             tape.buf = parentTape.buf;
             tape.multiSegment = true;
             resetLocal();
+            replaced = false;
             int total = 0;
             for (int i = 0; i < segCount; i++) {
                 int sIdx = segIndices[i];
@@ -963,9 +1011,19 @@ public final class RawOrderEnvelope {
             tape.rawLength = total;
         }
 
+        void initScratchInternal() {
+            tape.resetEmpty();
+            resetLocal();
+            replaced = false;
+        }
+
         public RawUserProfile initScratch() {
             tape.resetEmpty();
             resetLocal();
+            if (parent != null) {
+                replaced = true;
+                parent.onUserMutated();
+            }
             return this;
         }
 
@@ -1305,6 +1363,7 @@ public final class RawOrderEnvelope {
         private String descCache;
         private boolean descInArena;
         private WireWriter cachedWriter;
+        boolean replaced;
 
         public RawLineItem() {
             this(null, new ScratchUtf8Arena(64));
@@ -1316,15 +1375,35 @@ public final class RawOrderEnvelope {
             Arrays.fill(slotTapeIdx, -1);
         }
 
+        void wrapInternal(byte[] buf, int off, int len) {
+            tape.reset(buf, off, len);
+            resetLocal();
+            replaced = false;
+        }
+
         public RawLineItem wrap(byte[] buf, int off, int len) {
             tape.reset(buf, off, len);
             resetLocal();
+            if (parent != null) {
+                replaced = true;
+                parent.onItemMutated(parentItemIdx);
+            }
             return this;
+        }
+
+        void initScratchInternal() {
+            tape.resetEmpty();
+            resetLocal();
+            replaced = false;
         }
 
         public RawLineItem initScratch() {
             tape.resetEmpty();
             resetLocal();
+            if (parent != null) {
+                replaced = true;
+                parent.onItemMutated(parentItemIdx);
+            }
             return this;
         }
 
