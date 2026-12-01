@@ -125,17 +125,272 @@ public class Cpp20CodegenEndToEndTest {
         runCmd(optCmd.toArray(String[]::new));
         runCmd(binOpt.toString());
 
-        // Compile 2: ASan + UBSan (proves zero dangling string_view / arena realloc / UB issues!)
+        // Compile 2: ASan + strict non-recoverable UBSan (proves zero dangling string_view / arena realloc / UB!)
         Path binAsan = tmp.resolve("test_asan");
         List<String> asanCmd = new ArrayList<>(List.of(
                 "g++", "-O1", "-g", "-std=c++20", "-Wall", "-Wextra",
-                "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
                 "-I" + cppIncludeDir, "-I" + genLazyDir, "-I" + genPbDir,
                 harness.toString()));
         asanCmd.addAll(pbCc);
         asanCmd.addAll(List.of("-lprotobuf", "-o", binAsan.toString()));
         runCmd(asanCmd.toArray(String[]::new));
         runCmd(binAsan.toString());
+    }
+
+    @Test
+    @DisplayName("Issue #11 C++ regressions: nested forward refs, helper collisions (#12), eager+mutate (#8), drop unknowns (#9), packed throw (#11), strict UBSan (#13)")
+    void testIssue11CppRegressions(@TempDir Path tmp) throws Exception {
+        String protoSrc = """
+                syntax = "proto3";
+                package issue11.cpp;
+
+                // Issue #12a: nested sibling forward reference (A -> B declared after A)
+                message Outer {
+                  message A {
+                    B b = 1;
+                    Status s = 2;
+                  }
+                  message B {
+                    int32 val = 1;
+                  }
+                  enum Status {
+                    STATUS_UNSPECIFIED = 0;
+                    STATUS_OK = 1;
+                  }
+                  A a = 1;
+                }
+
+                // Issue #12a: cross-top-level nested reference (First -> Second.Inner)
+                message First {
+                  Second.Inner inner = 1;
+                }
+                message Second {
+                  message Inner {
+                    string tag = 1;
+                  }
+                }
+
+                // Issue #12b: field names colliding with internal C++ helper names
+                message HelperCollision {
+                  int32 ensure_scanned = 1;
+                  int32 reset_state = 2;
+                  int32 arena_const = 3;
+                  int32 strip_unknowns_deep = 4;
+                }
+
+                // Issues #8, #9, #11
+                message Pair {
+                  int32 a = 1;
+                  int32 b = 2;
+                  string name = 3;
+                }
+                message DropChild {
+                  int32 x = 1;
+                }
+                message DropParent {
+                  int32 a = 1;
+                  DropChild child = 2;
+                  repeated DropChild items = 3;
+                }
+                message PackedMsg {
+                  repeated int32 n = 1;
+                }
+                """;
+
+        Path protoFile = tmp.resolve("issue11_cpp.proto");
+        Files.writeString(protoFile, protoSrc, StandardCharsets.UTF_8);
+        Path descFile = tmp.resolve("issue11_cpp.pb");
+        Path protocForDesc = Files.isExecutable(systemProtoc)
+                ? systemProtoc
+                : Path.of(System.getProperty("lazyproto.protoc"));
+        runCmd(protocForDesc.toString(),
+                "--proto_path=" + tmp,
+                "--include_imports",
+                "--descriptor_set_out=" + descFile,
+                protoFile.toString());
+
+        FileDescriptorSet fds = FileDescriptorSet.parseFrom(Files.readAllBytes(descFile));
+
+        // 1. Default (preserve) header
+        CodeGeneratorResponse respPreserve = ProtocGenLazyProtoMain.generate(CodeGeneratorRequest.newBuilder()
+                .setParameter("target=cpp20,cpp_namespace_suffix=lazy,class_suffix=View")
+                .addAllProtoFile(fds.getFileList())
+                .addFileToGenerate("issue11_cpp.proto")
+                .build());
+        assertFalse(respPreserve.hasError(), "C++20 preserve codegen error: " + respPreserve.getError());
+        Path genPreserve = tmp.resolve("gen-preserve");
+        Files.createDirectories(genPreserve);
+        for (CodeGeneratorResponse.File f : respPreserve.getFileList()) {
+            Files.writeString(genPreserve.resolve(f.getName()), f.getContent(), StandardCharsets.UTF_8);
+        }
+
+        // 2. Drop unknown fields header (separate namespace suffix to include both in one TU)
+        CodeGeneratorResponse respDrop = ProtocGenLazyProtoMain.generate(CodeGeneratorRequest.newBuilder()
+                .setParameter("target=cpp20,cpp_namespace_suffix=dropns,class_suffix=View,unknown_fields=drop")
+                .addAllProtoFile(fds.getFileList())
+                .addFileToGenerate("issue11_cpp.proto")
+                .build());
+        assertFalse(respDrop.hasError(), "C++20 drop codegen error: " + respDrop.getError());
+        Path genDrop = tmp.resolve("gen-drop");
+        Files.createDirectories(genDrop);
+        for (CodeGeneratorResponse.File f : respDrop.getFileList()) {
+            Files.writeString(genDrop.resolve("drop_" + f.getName()), f.getContent(), StandardCharsets.UTF_8);
+        }
+
+        Assumptions.assumeTrue(hasGxxAndLibProtobuf, "g++ not available");
+
+        Path harness = tmp.resolve("issue11_cpp_test.cpp");
+        Files.writeString(harness, """
+                #include <cassert>
+                #include <cstdint>
+                #include <iostream>
+                #include <stdexcept>
+                #include <string>
+                #include "issue11_cpp.lazy.hpp"
+                #include "drop_issue11_cpp.lazy.hpp"
+
+                #define CHECK(expr) do { if (!(expr)) { \\
+                    std::cerr << "CHECK FAILED at line " << __LINE__ << ": " #expr << "\\n"; return 1; \\
+                } } while (0)
+
+                int main() {
+                    // #12a: Nested sibling forward ref & cross-top-level nested ref
+                    {
+                        issue11::cpp::lazy::OuterView o;
+                        o.init_scratch();
+                        o.a().b().set_val(42);
+                        o.a().set_s(issue11::cpp::lazy::OuterView::Status::STATUS_OK);
+                        std::string w = o.to_string();
+                        issue11::cpp::lazy::OuterView o2;
+                        o2.wrap(w);
+                        CHECK(o2.a().b().val() == 42);
+                        CHECK(o2.a().s() == issue11::cpp::lazy::OuterView::Status::STATUS_OK);
+
+                        issue11::cpp::lazy::FirstView f;
+                        f.init_scratch();
+                        f.inner().set_tag("cross-nested");
+                        std::string fw = f.to_string();
+                        issue11::cpp::lazy::FirstView f2;
+                        f2.wrap(fw);
+                        CHECK(f2.inner().tag() == "cross-nested");
+                    }
+
+                    // #12b: Internal helper name collision fields
+                    {
+                        issue11::cpp::lazy::HelperCollisionView hc;
+                        hc.init_scratch();
+                        hc.set_ensure_scanned(1).set_reset_state(2).set_arena_const(3).set_strip_unknowns_deep(4);
+                        std::string w = hc.to_string();
+                        issue11::cpp::lazy::HelperCollisionView hc2;
+                        hc2.wrap(w);
+                        CHECK(hc2.ensure_scanned_() == 1);
+                        CHECK(hc2.reset_state_() == 2);
+                        CHECK(hc2.arena_const_() == 3);
+                        CHECK(hc2.strip_unknowns_deep_() == 4);
+                    }
+
+                    // #8: decode_all_eager followed by set_a / clear_a
+                    {
+                        const uint8_t wire[] = {0x08, 0x01, 0x10, 0x02, 0x1A, 0x02, 'h', 'i'};
+                        issue11::cpp::lazy::PairView p;
+                        p.decode_all_eager(wire, 0, sizeof(wire));
+                        CHECK(p.a() == 1 && p.b() == 2 && p.name() == "hi");
+                        p.set_a(3);
+                        std::string out1 = p.to_string();
+                        issue11::cpp::lazy::PairView c1;
+                        c1.wrap(out1);
+                        CHECK(c1.a() == 3 && c1.b() == 2 && c1.name() == "hi");
+
+                        p.decode_all_eager(wire, 0, sizeof(wire));
+                        p.clear_a();
+                        std::string out2 = p.to_string();
+                        issue11::cpp::lazy::PairView c2;
+                        c2.wrap(out2);
+                        CHECK(c2.a() == 0 && c2.b() == 2 && c2.name() == "hi");
+                    }
+
+                    // #9: unknown_fields=drop on zero-getter path + nested submessages
+                    {
+                        const uint8_t top_unk[] = {0x08, 0x01, 0x98, 0x06, 0x02};
+                        issue11::cpp::dropns::DropParentView dp;
+                        dp.wrap(top_unk, 0, sizeof(top_unk));
+                        std::string s1 = dp.to_string(); // zero getters called!
+                        CHECK(s1.size() == 2 && static_cast<uint8_t>(s1[0]) == 0x08 && static_cast<uint8_t>(s1[1]) == 0x01);
+
+                        const uint8_t nested_unk[] = {
+                            0x08, 0x01,
+                            0x12, 0x04, 0x08, 0x05, 0x10, 0x09,
+                            0x1A, 0x04, 0x08, 0x07, 0x10, 0x0B
+                        };
+                        dp.wrap(nested_unk, 0, sizeof(nested_unk));
+                        std::string s2 = dp.to_string(); // zero getters called!
+                        const uint8_t exp2[] = {
+                            0x08, 0x01,
+                            0x12, 0x02, 0x08, 0x05,
+                            0x1A, 0x02, 0x08, 0x07
+                        };
+                        CHECK(s2.size() == sizeof(exp2));
+                        for (size_t i = 0; i < sizeof(exp2); ++i) {
+                            CHECK(static_cast<uint8_t>(s2[i]) == exp2[i]);
+                        }
+                    }
+
+                    // #11: Packed repeated scalar decode exception safety
+                    {
+                        const uint8_t trunc[] = {0x0A, 0x02, 0x01, 0x80};
+                        issue11::cpp::lazy::PackedMsgView pm;
+                        pm.wrap(trunc, 0, sizeof(trunc));
+                        bool threw1 = false, threw2 = false;
+                        try { (void)pm.n_count(); } catch (const std::runtime_error&) { threw1 = true; }
+                        try { (void)pm.n_count(); } catch (const std::runtime_error&) { threw2 = true; }
+                        CHECK(threw1 && threw2);
+
+                        const uint8_t valid[] = {0x0A, 0x02, 0x05, 0x06};
+                        pm.wrap(valid, 0, sizeof(valid));
+                        CHECK(pm.n_count() == 2 && pm.n(0) == 5 && pm.n(1) == 6);
+                    }
+
+                    std::cout << "[Issue #11 C++20 Regressions] ALL PASSED!\\n";
+                    return 0;
+                }
+                """, StandardCharsets.UTF_8);
+
+        // Compile 1: Strict -O2 -Wall -Wextra -Werror
+        Path binOpt = tmp.resolve("issue11_opt");
+        runCmd("g++", "-O2", "-std=c++20", "-Wall", "-Wextra", "-Werror",
+                "-I" + cppIncludeDir, "-I" + genPreserve, "-I" + genDrop,
+                harness.toString(), "-o", binOpt.toString());
+        runCmd(binOpt.toString());
+
+        // Compile 2: ASan + strict non-recoverable UBSan
+        Path binAsan = tmp.resolve("issue11_asan");
+        runCmd("g++", "-O1", "-g", "-std=c++20", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
+                "-I" + cppIncludeDir, "-I" + genPreserve, "-I" + genDrop,
+                harness.toString(), "-o", binAsan.toString());
+        runCmd(binAsan.toString());
+
+        // Issue #13: Verify recoverable UB actually terminates with non-zero exit code under our flags
+        Path ubProbe = tmp.resolve("ub_probe.cpp");
+        Files.writeString(ubProbe, """
+                #include <climits>
+                #include <iostream>
+                int main() {
+                    volatile int x = INT_MAX;
+                    int y = x + 1;
+                    std::cout << y << "\\n";
+                    return 0;
+                }
+                """, StandardCharsets.UTF_8);
+        Path ubBin = tmp.resolve("ub_probe");
+        runCmd("g++", "-O1", "-g", "-std=c++20",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                ubProbe.toString(), "-o", ubBin.toString());
+        CmdResult ubRes = runCmdRaw(ubBin.toString());
+        assertNotEquals(0, ubRes.exitCode(), "Strict UBSan must abort with non-zero exit on signed overflow");
+        assertTrue(ubRes.output().contains("runtime error") || ubRes.output().contains("signed integer overflow"),
+                "Expected UBSan diagnostic in output: " + ubRes.output());
     }
 
     private static String buildCppTestHarness() {
@@ -421,10 +676,24 @@ public class Cpp20CodegenEndToEndTest {
     }
 
     private static void runCmd(String... args) throws Exception {
-        Process p = new ProcessBuilder(Arrays.asList(args)).redirectErrorStream(true).start();
+        ProcessBuilder pb = new ProcessBuilder(Arrays.asList(args)).redirectErrorStream(true);
+        pb.environment().put("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1");
+        Process p = pb.start();
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         p.getInputStream().transferTo(bos);
         int rc = p.waitFor();
         assertEquals(0, rc, "Command failed (" + String.join(" ", args) + "):\n" + bos.toString(StandardCharsets.UTF_8));
     }
+
+    private static CmdResult runCmdRaw(String... args) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(Arrays.asList(args)).redirectErrorStream(true);
+        pb.environment().put("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1");
+        Process p = pb.start();
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        p.getInputStream().transferTo(bos);
+        int rc = p.waitFor();
+        return new CmdResult(rc, bos.toString(StandardCharsets.UTF_8));
+    }
+
+    private record CmdResult(int exitCode, String output) {}
 }

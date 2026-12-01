@@ -140,6 +140,12 @@ public final class DescriptorIrBuilder {
         for (EnumValueDescriptorProto v : e.getValueList()) {
             vals.add(new EnumValueModel(v.getName(), v.getNumber()));
         }
+        if (syntax == Syntax.PROTO2 && !vals.isEmpty() && vals.get(0).number() != 0) {
+            throw new IllegalArgumentException(
+                    "Unsupported proto2 enum '" + fullProtoName + "': first enum value '"
+                    + vals.get(0).name() + "' has non-zero number " + vals.get(0).number()
+                    + " (lazy-proto requires zero default; see UNSUPPORTED.md).");
+        }
         return new EnumModel(e.getName(), fullProtoName, simpleName, qualifiedName, simpleName, cppQualified, syntax == Syntax.PROTO3, vals);
     }
 
@@ -156,6 +162,11 @@ public final class DescriptorIrBuilder {
             CodegenConfig config) {
 
         boolean isMapEntry = m.hasOptions() && m.getOptions().getMapEntry();
+        if (m.getExtensionCount() > 0 || m.getExtensionRangeCount() > 0) {
+            throw new IllegalArgumentException(
+                    "Unsupported proto2 extensions on message '" + fullProtoName
+                    + "' (see UNSUPPORTED.md).");
+        }
         String simpleName = isTopLevel ? config.formatClassName(m.getName()) : m.getName();
         String qualifiedName = javaParentPrefix + simpleName;
         String childPrefix = qualifiedName + ".";
@@ -196,6 +207,17 @@ public final class DescriptorIrBuilder {
 
         for (int slot = 0; slot < m.getFieldCount(); slot++) {
             FieldDescriptorProto f = m.getField(slot);
+            if (f.getLabel() == FieldDescriptorProto.Label.LABEL_REQUIRED) {
+                throw new IllegalArgumentException(
+                        "Unsupported proto2 'required' field '" + fullProtoName + "." + f.getName()
+                        + "' (lazy-proto rejects proto2 required constraints at compile time; see UNSUPPORTED.md).");
+            }
+            if (f.hasDefaultValue() && !f.getDefaultValue().isEmpty()) {
+                throw new IllegalArgumentException(
+                        "Unsupported proto2 explicit default value on field '" + fullProtoName + "." + f.getName()
+                        + "' [default = " + f.getDefaultValue()
+                        + "] (lazy-proto rejects non-zero/explicit proto2 defaults at compile time; see UNSUPPORTED.md).");
+            }
             FieldType ft = mapFieldType(f.getType());
             boolean isRepeatedProto = f.getLabel() == FieldDescriptorProto.Label.LABEL_REPEATED;
             boolean isMap = false;

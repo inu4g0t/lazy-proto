@@ -7,7 +7,10 @@ import io.lazyproto.compiler.ir.LazySchemaIR.*;
 import io.lazyproto.compiler.java.CodeWriter;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -33,19 +36,68 @@ public final class Cpp20ViewEmitter {
             "static_cast", "struct", "switch", "template", "this", "thread_local", "throw",
             "true", "try", "typedef", "typeid", "typename", "union", "unsigned", "using",
             "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq",
-            // Reserved view method names
+            // Reserved view & internal helper method names
             "wrap", "init_scratch", "is_scanned", "is_clean", "is_same_size_dirty_only",
-            "validate_deep", "max_serialized_size", "write_to_buffer", "to_string",
+            "validate_deep", "strip_unknowns_deep", "max_serialized_size", "write_to_buffer", "to_string",
             "write_spliced_to", "apply_in_place_patches", "wrap_multi_segments",
-            "bind_parent", "detach_parent", "arena"
+            "bind_parent", "detach_parent", "arena", "arena_const",
+            "ensure_scanned", "on_scan_entry", "reset_state", "notify_parent",
+            "mark_scalar_modified", "clear_scalar_slot", "on_child_mutated",
+            "on_child_mutated_trampoline", "write_dirty_entry", "write_appended",
+            "decode_all_eager"
     );
 
     private final SchemaModel schema;
     private final CodegenConfig config;
+    private final Map<String, String> flatMsgSimple = new HashMap<>();
+    private final Map<String, String> flatMsgQualified = new HashMap<>();
+    private final Map<String, String> flatEnumSimple = new HashMap<>();
+    private final Map<String, String> flatEnumQualified = new HashMap<>();
 
     public Cpp20ViewEmitter(SchemaModel schema, CodegenConfig config) {
         this.schema = schema;
         this.config = config;
+        indexFlatNames();
+    }
+
+    private void indexFlatNames() {
+        Set<String> nestedMsgs = new HashSet<>();
+        Set<String> nestedEnums = new HashSet<>();
+        for (MessageModel m : schema.messagesByFullName().values()) {
+            for (MessageModel nm : m.nestedMessages()) nestedMsgs.add(nm.fullProtoName());
+            for (EnumModel ne : m.nestedEnums()) nestedEnums.add(ne.fullProtoName());
+        }
+        for (EnumModel em : schema.enumsByFullName().values()) {
+            if (!nestedEnums.contains(em.fullProtoName())) {
+                flatEnumSimple.put(em.fullProtoName(), em.cppSimpleName());
+                flatEnumQualified.put(em.fullProtoName(), em.cppQualifiedName());
+            }
+        }
+        for (MessageModel m : schema.messagesByFullName().values()) {
+            if (!nestedMsgs.contains(m.fullProtoName())) {
+                indexFlatMessageRecursive(m, m.cppSimpleName(), m.cppQualifiedName());
+            }
+        }
+    }
+
+    private void indexFlatMessageRecursive(MessageModel m, String simple, String qualified) {
+        flatMsgSimple.put(m.fullProtoName(), simple);
+        flatMsgQualified.put(m.fullProtoName(), qualified);
+        for (EnumModel ne : m.nestedEnums()) {
+            flatEnumSimple.put(ne.fullProtoName(), simple + "__lp_" + ne.cppSimpleName());
+            flatEnumQualified.put(ne.fullProtoName(), qualified + "__lp_" + ne.cppSimpleName());
+        }
+        for (MessageModel nm : m.nestedMessages()) {
+            indexFlatMessageRecursive(nm, simple + "__lp_" + nm.cppSimpleName(), qualified + "__lp_" + nm.cppSimpleName());
+        }
+    }
+
+    private String flatSimple(MessageModel mm) {
+        return flatMsgSimple.getOrDefault(mm.fullProtoName(), mm.cppSimpleName());
+    }
+
+    private String flatSimple(EnumModel em) {
+        return flatEnumSimple.getOrDefault(em.fullProtoName(), em.cppSimpleName());
     }
 
     public List<CodeGeneratorResponse.File> emitAll() {
@@ -82,27 +134,29 @@ public final class Cpp20ViewEmitter {
             w.blankLine();
         }
 
-        // Phase 1: Top-level enums & forward declarations of all top-level messages
+        // Phase 1: All enums (top-level + flattened nested) & forward declarations of all messages (top-level + flattened nested)
         for (EnumModel em : file.topLevelEnums()) {
             emitEnum(w, em);
             w.blankLine();
         }
         for (MessageModel mm : file.topLevelMessages()) {
-            w.line("class " + mm.cppSimpleName() + ";");
+            emitNestedEnumsFlatRecursive(w, mm);
+        }
+        for (MessageModel mm : file.topLevelMessages()) {
+            emitForwardDeclsFlatRecursive(w, mm);
         }
         if (!file.topLevelMessages().isEmpty()) {
             w.blankLine();
         }
 
-        // Phase 2: Class declarations (including nested enums/messages)
+        // Phase 2: Flat class declarations (all top-level + nested messages; enclosing classes expose `using Nested = ...;`)
         for (MessageModel mm : file.topLevelMessages()) {
-            emitMessageClassDecl(w, mm);
-            w.blankLine();
+            emitMessageClassDeclFlatRecursive(w, mm);
         }
 
         // Phase 3: Out-of-line inline definitions (all types complete -> cycles/forward refs 100% safe)
         for (MessageModel mm : file.topLevelMessages()) {
-            emitMessageOutOfLineDefsRecursive(w, mm, mm.cppSimpleName());
+            emitMessageOutOfLineDefsRecursive(w, mm, flatSimple(mm));
         }
 
         if (hasNs) {
@@ -119,8 +173,33 @@ public final class Cpp20ViewEmitter {
     // Enum Emission
     // =========================================================================
 
+    private void emitNestedEnumsFlatRecursive(CodeWriter w, MessageModel mm) {
+        for (EnumModel ne : mm.nestedEnums()) {
+            emitEnum(w, ne);
+            w.blankLine();
+        }
+        for (MessageModel nm : mm.nestedMessages()) {
+            emitNestedEnumsFlatRecursive(w, nm);
+        }
+    }
+
+    private void emitForwardDeclsFlatRecursive(CodeWriter w, MessageModel mm) {
+        w.line("class " + flatSimple(mm) + ";");
+        for (MessageModel nm : mm.nestedMessages()) {
+            emitForwardDeclsFlatRecursive(w, nm);
+        }
+    }
+
+    private void emitMessageClassDeclFlatRecursive(CodeWriter w, MessageModel mm) {
+        emitMessageClassDecl(w, mm);
+        w.blankLine();
+        for (MessageModel nm : mm.nestedMessages()) {
+            emitMessageClassDeclFlatRecursive(w, nm);
+        }
+    }
+
     private void emitEnum(CodeWriter w, EnumModel em) {
-        w.openBlock("enum class " + em.cppSimpleName() + " : int32_t");
+        w.openBlock("enum class " + flatSimple(em) + " : int32_t");
         for (int i = 0; i < em.values().size(); i++) {
             EnumValueModel v = em.values().get(i);
             String comma = (i + 1 < em.values().size()) ? "," : "";
@@ -134,7 +213,7 @@ public final class Cpp20ViewEmitter {
     // =========================================================================
 
     private void emitMessageClassDecl(CodeWriter w, MessageModel mm) {
-        String cls = mm.cppSimpleName();
+        String cls = flatSimple(mm);
         int numFields = mm.fields().size();
         int maskSlots = Math.max(1, numFields);
 
@@ -143,13 +222,14 @@ public final class Cpp20ViewEmitter {
         w.line("public:");
         w.indent();
 
-        // Nested enums & nested message classes (map entries & nested types)
+        // Nested enum & message type aliases (pointing to flat namespace-scope types so arbitrary forward refs compile!)
         for (EnumModel ne : mm.nestedEnums()) {
-            emitEnum(w, ne);
-            w.blankLine();
+            w.line("using " + ne.cppSimpleName() + " = " + flatSimple(ne) + ";");
         }
         for (MessageModel nm : mm.nestedMessages()) {
-            emitMessageClassDecl(w, nm);
+            w.line("using " + nm.cppSimpleName() + " = " + flatSimple(nm) + ";");
+        }
+        if (!mm.nestedEnums().isEmpty() || !mm.nestedMessages().isEmpty()) {
             w.blankLine();
         }
 
@@ -198,8 +278,15 @@ public final class Cpp20ViewEmitter {
         w.line("bool is_clean() const noexcept;");
         w.line("bool is_same_size_dirty_only() const noexcept;");
         w.line("void validate_deep();");
+        if (config.unknownFieldsMode() == UnknownFieldsMode.DROP) {
+            w.line("void strip_unknowns_deep();");
+        }
         w.blankLine();
-        w.line("size_t max_serialized_size() const noexcept;");
+        if (config.unknownFieldsMode() == UnknownFieldsMode.DROP) {
+            w.line("size_t max_serialized_size() const;");
+        } else {
+            w.line("size_t max_serialized_size() const noexcept;");
+        }
         w.line("size_t write_to_buffer(uint8_t* out_buf, size_t cap) const;");
         w.line("std::string to_string() const;");
         w.line("void write_spliced_to(::lazyproto::WireWriter& w) const noexcept;");
@@ -237,6 +324,12 @@ public final class Cpp20ViewEmitter {
             w.line("int32_t slot_tape_idx_[" + numFields + "];");
         }
         w.line("bool scanned_ = false;");
+        if (mm.isEagerLeafCandidate()) {
+            w.line("bool eager_decoded_ = false;");
+        }
+        if (config.unknownFieldsMode() == UnknownFieldsMode.DROP) {
+            w.line("bool unknowns_stripped_ = false;");
+        }
         w.line("bool multi_segment_ = false;");
         w.line("bool has_deleted_ = false;");
         w.line("bool has_shadowed_ = false;");
@@ -328,7 +421,7 @@ public final class Cpp20ViewEmitter {
     }
 
     private void emitFieldDecls(CodeWriter w, MessageModel mm, FieldModel f) {
-        String cls = mm.cppSimpleName();
+        String cls = flatSimple(mm);
         String fn = f.protoName();
         String getter = escapeCppIdent(fn);
 
@@ -425,7 +518,7 @@ public final class Cpp20ViewEmitter {
 
     private void emitMessageOutOfLineDefsRecursive(CodeWriter w, MessageModel mm, String scope) {
         for (MessageModel nm : mm.nestedMessages()) {
-            emitMessageOutOfLineDefsRecursive(w, nm, scope + "::" + nm.cppSimpleName());
+            emitMessageOutOfLineDefsRecursive(w, nm, flatSimple(nm));
         }
         emitMessageOutOfLineDefs(w, mm, scope);
     }
@@ -434,12 +527,12 @@ public final class Cpp20ViewEmitter {
         int numFields = mm.fields().size();
 
         // Constructor & Destructor
-        w.openBlock("inline " + scope + "::" + mm.cppSimpleName() + "() noexcept");
+        w.openBlock("inline " + scope + "::" + scope + "() noexcept");
         if (numFields > 0) {
             w.line("std::memset(slot_tape_idx_, -1, sizeof(slot_tape_idx_));");
         }
         w.closeBlock();
-        w.line("inline " + scope + "::~" + mm.cppSimpleName() + "() noexcept = default;");
+        w.line("inline " + scope + "::~" + scope + "() noexcept = default;");
         w.blankLine();
 
         // Lifecycle
@@ -492,6 +585,12 @@ public final class Cpp20ViewEmitter {
         w.line("own_arena_.reset();");
         w.closeBlock();
         w.line("scanned_ = false;");
+        if (mm.isEagerLeafCandidate()) {
+            w.line("eager_decoded_ = false;");
+        }
+        if (config.unknownFieldsMode() == UnknownFieldsMode.DROP) {
+            w.line("unknowns_stripped_ = false;");
+        }
         w.line("multi_segment_ = false;");
         w.line("has_deleted_ = false;");
         w.line("has_shadowed_ = false;");
@@ -554,13 +653,42 @@ public final class Cpp20ViewEmitter {
         // Scanner
         w.blankLine();
         w.openBlock("inline void " + scope + "::ensure_scanned()");
-        w.openBlock("if (!scanned_) [[unlikely]]");
-        w.line("scanned_ = true;");
+        if (mm.isEagerLeafCandidate()) {
+            w.openBlock("if (!scanned_ || eager_decoded_) [[unlikely]]");
+            w.line("scanned_ = true;");
+            w.line("eager_decoded_ = false;");
+        } else {
+            w.openBlock("if (!scanned_) [[unlikely]]");
+            w.line("scanned_ = true;");
+        }
         w.openBlock("if (buf_ != nullptr && raw_len_ > 0U)");
         w.line("::lazyproto::scan_wire_range(buf_, raw_off_, raw_off_ + raw_len_, tape_, [this](uint32_t idx, ::lazyproto::TapeEntry& e) { on_scan_entry(idx, e); });");
         w.closeBlock();
         w.closeBlock();
         w.closeBlock();
+
+        if (config.unknownFieldsMode() == UnknownFieldsMode.DROP) {
+            w.blankLine();
+            w.openBlock("inline void " + scope + "::strip_unknowns_deep()");
+            w.line("if (unknowns_stripped_) return;");
+            w.line("unknowns_stripped_ = true;");
+            w.line("ensure_scanned();");
+            w.line("if (has_deleted_) notify_parent();");
+            for (FieldModel f : mm.fields()) {
+                String fn = f.protoName();
+                if (f.cardinality() == Cardinality.SINGULAR && f.type() == FieldType.MESSAGE) {
+                    w.openBlock("if (!" + fn + "_cleared_ && (!" + fn + "_seg_tape_idx_.empty() || present_mask_.test(" + f.slot() + "U)))");
+                    w.line(escapeCppIdent(fn) + "().strip_unknowns_deep();");
+                    w.closeBlock();
+                } else if ((f.cardinality() == Cardinality.REPEATED && f.type() == FieldType.MESSAGE)
+                        || f.cardinality() == Cardinality.MAP) {
+                    w.openBlock("for (uint32_t i = 0, n = " + fn + "_slot_.count(); i < n; ++i)");
+                    w.line(fn + "_slot_.get(i, buf_, tape_, this, &on_child_mutated_trampoline, " + f.slot() + "U, arena()).strip_unknowns_deep();");
+                    w.closeBlock();
+                }
+            }
+            w.closeBlock();
+        }
 
         w.blankLine();
         w.openBlock("inline void " + scope + "::on_scan_entry(uint32_t idx, ::lazyproto::TapeEntry& e)");
@@ -1490,7 +1618,12 @@ public final class Cpp20ViewEmitter {
     private void emitCppSerializationDefs(CodeWriter w, MessageModel mm, String scope) {
         // max_serialized_size
         w.blankLine();
-        w.openBlock("inline size_t " + scope + "::max_serialized_size() const noexcept");
+        if (config.unknownFieldsMode() == UnknownFieldsMode.DROP) {
+            w.openBlock("inline size_t " + scope + "::max_serialized_size() const");
+            w.line("const_cast<" + scope + "*>(this)->strip_unknowns_deep();");
+        } else {
+            w.openBlock("inline size_t " + scope + "::max_serialized_size() const noexcept");
+        }
         w.line("if (is_clean() || is_same_size_dirty_only()) return raw_len_;");
         w.line("size_t sz = raw_len_;");
         for (FieldModel f : mm.fields()) {
@@ -1698,6 +1831,7 @@ public final class Cpp20ViewEmitter {
         w.openBlock("inline " + scope + "& " + scope + "::decode_all_eager(const uint8_t* buf, uint32_t off, uint32_t len)");
         w.line("wrap(buf, off, len);");
         w.line("scanned_ = true;");
+        w.line("eager_decoded_ = true;");
         for (FieldModel f : mm.fields()) {
             String fn = f.protoName();
             if (f.type().isStringOrBytes()) {
@@ -1768,12 +1902,16 @@ public final class Cpp20ViewEmitter {
     // =========================================================================
 
     private String resolveCppType(String fullProtoName) {
+        String flat = flatMsgQualified.get(fullProtoName);
+        if (flat != null) return flat;
         MessageModel target = schema.messagesByFullName().get(fullProtoName);
         if (target == null) throw new IllegalArgumentException("Unresolved C++ message type: " + fullProtoName);
         return target.cppQualifiedName();
     }
 
     private String resolveCppEnumType(String fullProtoName) {
+        String flat = flatEnumQualified.get(fullProtoName);
+        if (flat != null) return flat;
         EnumModel target = schema.enumsByFullName().get(fullProtoName);
         if (target == null) throw new IllegalArgumentException("Unresolved C++ enum type: " + fullProtoName);
         return target.cppQualifiedName();

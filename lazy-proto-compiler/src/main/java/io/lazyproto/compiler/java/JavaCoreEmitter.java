@@ -156,6 +156,18 @@ public final class JavaCoreEmitter {
         }
         w.closeBlock(";");
         w.closeBlock();
+        w.blankLine();
+        w.openBlock("public static boolean isValidValue(int value)");
+        w.openBlock("return switch (value)");
+        Set<Integer> seenValid = new HashSet<>();
+        for (EnumValueModel v : em.values()) {
+            if (seenValid.add(v.number())) {
+                w.line("case " + v.number() + " -> true;");
+            }
+        }
+        w.line("default -> false;");
+        w.closeBlock(";");
+        w.closeBlock();
         w.closeBlock();
     }
 
@@ -274,6 +286,12 @@ public final class JavaCoreEmitter {
         }
         w.line("private boolean hasDeleted;");
         w.line("private boolean hasShadowed;");
+        if (mm.isEagerLeafCandidate()) {
+            w.line("private boolean eagerDecoded;");
+        }
+        if (config.unknownFieldsMode() == UnknownFieldsMode.DROP) {
+            w.line("private boolean unknownsStripped;");
+        }
 
         switch (mm.bitMaskKind()) {
             case INT_32 -> {
@@ -346,7 +364,14 @@ public final class JavaCoreEmitter {
                         w.line("private final RepeatedScalarSlots.BytesSlot " + c + "Slot = new RepeatedScalarSlots.BytesSlot();");
                     } else {
                         String slotCls = repeatedPrimitiveSlotClass(f.type());
-                        w.line("private final RepeatedScalarSlots." + slotCls + " " + c + "Slot = new RepeatedScalarSlots." + slotCls + "();");
+                        if (isClosedEnumField(f)) {
+                            String enumType = resolveEnumJavaType(f.typeFullName());
+                            boolean preserveUnk = config.unknownFieldsMode() == UnknownFieldsMode.PRESERVE;
+                            w.line("private final RepeatedScalarSlots." + slotCls + " " + c
+                                    + "Slot = new RepeatedScalarSlots." + slotCls + "(" + enumType + "::isValidValue, " + preserveUnk + ");");
+                        } else {
+                            w.line("private final RepeatedScalarSlots." + slotCls + " " + c + "Slot = new RepeatedScalarSlots." + slotCls + "();");
+                        }
                     }
                 }
                 case MAP -> {
@@ -450,6 +475,12 @@ public final class JavaCoreEmitter {
         }
         w.line("hasDeleted = false;");
         w.line("hasShadowed = false;");
+        if (mm.isEagerLeafCandidate()) {
+            w.line("eagerDecoded = false;");
+        }
+        if (config.unknownFieldsMode() == UnknownFieldsMode.DROP) {
+            w.line("unknownsStripped = false;");
+        }
         emitClearAllMasks(w, mm);
         for (OneofModel oo : mm.oneofs()) {
             w.line(oo.camelName() + "Case = 0;");
@@ -532,13 +563,42 @@ public final class JavaCoreEmitter {
 
     private void emitScanMethods(CodeWriter w, MessageModel mm) {
         w.openBlock("private void ensureScanned()");
-        w.openBlock("if (!tape.scanned)");
-        w.line("tape.scanned = true;");
+        if (mm.isEagerLeafCandidate()) {
+            w.openBlock("if (!tape.scanned || eagerDecoded)");
+            w.line("tape.scanned = true;");
+            w.line("eagerDecoded = false;");
+        } else {
+            w.openBlock("if (!tape.scanned)");
+            w.line("tape.scanned = true;");
+        }
         w.openBlock("if (tape.rawLength > 0)");
         w.line("tape.scanRange(tape.buf, tape.rawOffset, tape.rawOffset + tape.rawLength, scanVisitor);");
         w.closeBlock();
         w.closeBlock();
         w.closeBlock();
+
+        if (config.unknownFieldsMode() == UnknownFieldsMode.DROP) {
+            w.blankLine();
+            w.openBlock("public void stripUnknownsDeep()");
+            w.line("if (unknownsStripped) return;");
+            w.line("unknownsStripped = true;");
+            w.line("ensureScanned();");
+            w.line("if (hasDeleted) notifyParent();");
+            for (FieldModel f : mm.fields()) {
+                String c = f.camelName();
+                if (f.cardinality() == Cardinality.SINGULAR && f.type() == FieldType.MESSAGE) {
+                    w.openBlock("if (!" + c + "Cleared && (" + c + "SegCount > 0 || " + exprTestBit(mm, "presentMask", f.slot()) + "))");
+                    w.line(c + "().stripUnknownsDeep();");
+                    w.closeBlock();
+                } else if ((f.cardinality() == Cardinality.REPEATED && f.type() == FieldType.MESSAGE)
+                        || f.cardinality() == Cardinality.MAP) {
+                    w.openBlock("for (int i = 0, n = " + c + "Slot.count(); i < n; i++)");
+                    w.line(c + "Slot.get(i, tape, this, " + f.slot() + ", arena()).stripUnknownsDeep();");
+                    w.closeBlock();
+                }
+            }
+            w.closeBlock();
+        }
 
         w.blankLine();
         w.openBlock("private void onScanField(int tapeIdx, int fn, int wt)");
@@ -565,7 +625,13 @@ public final class JavaCoreEmitter {
                         w.closeBlock();
                     } else {
                         String elemWt = wireTypeConst(f.type().wireType());
-                        w.openBlock("if (wt == WireFormat.WIRETYPE_LENGTH_DELIMITED || wt == " + elemWt + ")");
+                        if (isClosedEnumField(f)) {
+                            String enumType = resolveEnumJavaType(f.typeFullName());
+                            w.openBlock("if (wt == WireFormat.WIRETYPE_LENGTH_DELIMITED || (wt == " + elemWt
+                                    + " && " + enumType + ".isValidValue(WireReader.readVarint32At(tape.buf, tape.valueOffset(tapeIdx)))))");
+                        } else {
+                            w.openBlock("if (wt == WireFormat.WIRETYPE_LENGTH_DELIMITED || wt == " + elemWt + ")");
+                        }
                         w.line(c + "Slot.recordChunk(tapeIdx);");
                         w.line(stmtSetBit(mm, "presentMask", f.slot()));
                         emitUnknownDropElse(w);
@@ -582,7 +648,13 @@ public final class JavaCoreEmitter {
                 }
                 case SINGULAR -> {
                     String expectedWt = wireTypeConst(f.type().wireType());
-                    w.openBlock("if (wt == " + expectedWt + ")");
+                    if (isClosedEnumField(f)) {
+                        String enumType = resolveEnumJavaType(f.typeFullName());
+                        w.openBlock("if (wt == " + expectedWt
+                                + " && " + enumType + ".isValidValue(WireReader.readVarint32At(tape.buf, tape.valueOffset(tapeIdx))))");
+                    } else {
+                        w.openBlock("if (wt == " + expectedWt + ")");
+                    }
                     if (f.isInOneof()) {
                         OneofModel oo = mm.oneofs().get(f.oneofIndex());
                         w.line("shadowOtherOneofOnScan_" + oo.camelName() + "(" + f.fieldNumber() + ");");
@@ -1713,6 +1785,9 @@ public final class JavaCoreEmitter {
         // writeToBuffer
         w.line("@Override");
         w.openBlock("public int writeToBuffer(byte[] outBuf, int outOffset)");
+        if (config.unknownFieldsMode() == UnknownFieldsMode.DROP) {
+            w.line("stripUnknownsDeep();");
+        }
         w.openBlock("if (isClean())");
         w.line("int len = tape.rawLength;");
         w.line("if (len > 0) System.arraycopy(tape.buf, tape.rawOffset, outBuf, outOffset, len);");
@@ -1741,6 +1816,9 @@ public final class JavaCoreEmitter {
         w.blankLine();
         w.line("@Override");
         w.openBlock("public int maxSerializedSize()");
+        if (config.unknownFieldsMode() == UnknownFieldsMode.DROP) {
+            w.line("stripUnknownsDeep();");
+        }
         w.line("if (isClean() || isSameSizeDirtyOnly()) return tape.rawLength;");
         w.line("int sz = tape.rawLength;");
         for (FieldModel f : mm.fields()) {
@@ -1844,6 +1922,9 @@ public final class JavaCoreEmitter {
         w.blankLine();
         w.line("@Override");
         w.openBlock("public void writeSplicedTo(WireWriter w)");
+        if (config.unknownFieldsMode() == UnknownFieldsMode.DROP) {
+            w.line("stripUnknownsDeep();");
+        }
         w.openBlock("if (isClean())");
         w.line("if (tape.rawLength > 0) w.writeRawBytes(tape.buf, tape.rawOffset, tape.rawLength);");
         w.line("return;");
@@ -1961,6 +2042,7 @@ public final class JavaCoreEmitter {
         w.line("tape.reset(buf, off, len);");
         w.line("resetState();");
         w.line("tape.scanned = true;");
+        w.line("eagerDecoded = true;");
         for (FieldModel f : mm.fields()) {
             String c = f.camelName();
             switch (f.type()) {
@@ -2000,7 +2082,17 @@ public final class JavaCoreEmitter {
                 case 0 -> { // VARINT
                     w.line("int vPos = cursor;");
                     w.line("cursor = WireReader.skipVarintSWAR(buf, cursor, limit);");
-                    w.line(c + "Val = " + wireReadExpr(f.type(), "buf", "vPos") + ";");
+                    if (isClosedEnumField(f)) {
+                        String enumType = resolveEnumJavaType(f.typeFullName());
+                        w.line("int ev = WireReader.readVarint32At(buf, vPos);");
+                        w.openBlock("if (" + enumType + ".isValidValue(ev))");
+                        w.line(c + "Val = ev;");
+                        w.line(stmtSetBit(mm, "presentMask", f.slot()));
+                        w.closeBlock();
+                    } else {
+                        w.line(c + "Val = " + wireReadExpr(f.type(), "buf", "vPos") + ";");
+                        w.line(stmtSetBit(mm, "presentMask", f.slot()));
+                    }
                 }
                 case 1 -> { // FIXED64
                     w.line("if (8 > limit - cursor) throw new IllegalArgumentException(\"Truncated fixed64\");");
@@ -2033,7 +2125,9 @@ public final class JavaCoreEmitter {
                     w.line("cursor += l;");
                 }
             }
-            w.line(stmtSetBit(mm, "presentMask", f.slot()));
+            if (f.type().wireType() != 0) {
+                w.line(stmtSetBit(mm, "presentMask", f.slot()));
+            }
             w.closeBlock();
         }
         w.openBlock("default ->");
@@ -2385,6 +2479,12 @@ public final class JavaCoreEmitter {
 
     private static String mapValueSetterCall(FieldModel valField, String entryVar, String valVar) {
         return entryVar + ".setValue(" + valVar + ")";
+    }
+
+    private boolean isClosedEnumField(FieldModel f) {
+        if (f.type() != FieldType.ENUM) return false;
+        EnumModel em = schema.enumsByFullName().get(f.typeFullName());
+        return em != null && !em.openEnum();
     }
 
     private String mapValueDefaultLiteral(FieldModel valField) {
