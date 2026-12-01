@@ -153,9 +153,12 @@ public final class RawOrderEnvelope {
         varSizeItemCount = 0;
         appendedItemCount = 0;
         poolUsed = 0;
+        user.replaced = true;
     }
 
     public boolean isScanned() { return tape.scanned; }
+
+    public boolean isUserDecoded() { return (decodedMask & BIT_USER) != 0; }
 
     public int rawLength() { return tape.rawLength; }
 
@@ -654,6 +657,7 @@ public final class RawOrderEnvelope {
     }
 
     void onUserMutated() {
+        ensureScanned();
         contentVersion++;
         presentMask |= BIT_USER;
         if (userSegCount > 0) {

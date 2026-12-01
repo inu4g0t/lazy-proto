@@ -509,6 +509,7 @@ public final class MutableOrderProto {
 
         @Override
         protected void mergeFromTypedMessage(MessageLite other) {
+            boolean userWasDecoded = raw.isUserDecoded();
             if (other instanceof OrderEnvelopeOrBuilder src) {
                 if (src.getOrderId() != 0L) setOrderId(src.getOrderId());
                 String buyer = src.getBuyerName();
@@ -537,6 +538,9 @@ public final class MutableOrderProto {
                     } catch (InvalidProtocolBufferException e) {
                         throw new IllegalArgumentException(e);
                     }
+                    if (userWasDecoded || src.hasUser()) {
+                        raw.user();
+                    }
                 }
                 return;
             }
@@ -546,6 +550,9 @@ public final class MutableOrderProto {
                     mergeFrom(bytes, 0, bytes.length);
                 } catch (InvalidProtocolBufferException e) {
                     throw new IllegalArgumentException(e);
+                }
+                if (userWasDecoded) {
+                    raw.user();
                 }
             }
         }

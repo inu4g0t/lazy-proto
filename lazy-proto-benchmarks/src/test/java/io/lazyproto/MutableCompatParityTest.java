@@ -336,6 +336,54 @@ public class MutableCompatParityTest {
                 .build();
         assertEquals(expectedMerged, actualMerged,
                 "Root Mode 2 recursive merge must match official protobuf-java including nested unknowns");
+
+        // #14-1: Retained child user builder edited AFTER merging root unknown must NOT drop root fields/unknowns
+        // Target: 08 07 2a 02 08 0b (order_id=7, user.user_id=11)
+        // Source: 2a 02 18 03 58 01 (user.vip=3, root unknown field 11=1)
+        byte[] tWire = hex("08072a02080b");
+        byte[] sWire = hex("2a0218035801");
+        OrderEnvelope.Builder offRef = OrderEnvelope.parseFrom(tWire).toBuilder();
+        UserProfile.Builder offChild = offRef.getUserBuilder();
+        offRef.mergeFrom(OrderEnvelope.parseFrom(sWire));
+        offChild.setUserId(12);
+        OrderEnvelope expectedRetained = offRef.build();
+
+        for (boolean useMessageLite : new boolean[] {false, true}) {
+            for (boolean primeCache : new boolean[] {false, true}) {
+                MutableOrderEnvelope target = MutableOrderEnvelope.parseFrom(tWire);
+                MutableUserProfile retainedChild = target.getUserBuilder();
+                if (primeCache) {
+                    assertTrue(target.cachedEncodedView().length() > 0);
+                }
+                MutableOrderEnvelope src = MutableOrderEnvelope.parseFrom(sWire);
+                if (useMessageLite) {
+                    target.mergeFrom((MessageLite) src);
+                } else {
+                    target.mergeFrom((Message) src);
+                }
+                retainedChild.setUserId(12);
+
+                byte[] freshOut = target.toByteArray();
+                Utf8Slice cachedView = target.cachedEncodedView();
+                byte[] cachedOut = new byte[cachedView.length()];
+                System.arraycopy(cachedView.array(), cachedView.offset(), cachedOut, 0, cachedOut.length);
+
+                assertEquals(expectedRetained, OrderEnvelope.parseFrom(freshOut),
+                        "Fresh output mismatch (lite=" + useMessageLite + ", primeCache=" + primeCache + ")");
+                assertEquals(expectedRetained, OrderEnvelope.parseFrom(cachedOut),
+                        "Cached output mismatch (lite=" + useMessageLite + ", primeCache=" + primeCache + ")");
+            }
+        }
+
+        // Also verify when source has ONLY root unknown (no user) and retained child is mutated afterward
+        MutableOrderEnvelope targetOnlyUnk = MutableOrderEnvelope.parseFrom(tWire);
+        MutableUserProfile retainedOnlyUnk = targetOnlyUnk.getUserBuilder();
+        targetOnlyUnk.mergeFrom((Message) MutableOrderEnvelope.parseFrom(hex("5801")));
+        retainedOnlyUnk.setUserId(12);
+        OrderEnvelope decOnlyUnk = OrderEnvelope.parseFrom(targetOnlyUnk.toByteArray());
+        assertEquals(7L, decOnlyUnk.getOrderId());
+        assertEquals(12L, decOnlyUnk.getUser().getUserId());
+        assertEquals(1L, decOnlyUnk.getUnknownFields().getField(11).getVarintList().get(0));
     }
 
     private static byte[] hex(String s) {
