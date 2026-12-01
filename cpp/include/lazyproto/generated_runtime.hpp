@@ -903,6 +903,23 @@ public:
         }
         return sz;
     }
+
+    size_t max_extra_serialized_size_mut(uint32_t t_size) {
+        size_t sz = 0;
+        if (!cleared_ && var_size_count_ > 0U) {
+            for (size_t i = 0; i < active_states_.size(); ++i) {
+                if (active_states_[i] == STATE_VAR_SIZE && active_items_[i] != nullptr) {
+                    size_t isz = active_items_[i]->max_serialized_size();
+                    sz += t_size + varint32_size(static_cast<uint32_t>(isz)) + isz;
+                }
+            }
+        }
+        for (ChildView* c : appended_items_) {
+            size_t isz = c->max_serialized_size();
+            sz += t_size + varint32_size(static_cast<uint32_t>(isz)) + isz;
+        }
+        return sz;
+    }
 };
 
 } // namespace lazyproto::detail

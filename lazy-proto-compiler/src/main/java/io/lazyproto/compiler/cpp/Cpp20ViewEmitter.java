@@ -7,6 +7,7 @@ import io.lazyproto.compiler.ir.LazySchemaIR.*;
 import io.lazyproto.compiler.java.CodeWriter;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -67,28 +68,77 @@ public final class Cpp20ViewEmitter {
             for (MessageModel nm : m.nestedMessages()) nestedMsgs.add(nm.fullProtoName());
             for (EnumModel ne : m.nestedEnums()) nestedEnums.add(ne.fullProtoName());
         }
+        Map<String, Set<String>> usedByNs = new HashMap<>();
+
+        List<EnumModel> topEnums = new ArrayList<>();
         for (EnumModel em : schema.enumsByFullName().values()) {
-            if (!nestedEnums.contains(em.fullProtoName())) {
-                flatEnumSimple.put(em.fullProtoName(), em.cppSimpleName());
-                flatEnumQualified.put(em.fullProtoName(), em.cppQualifiedName());
-            }
+            if (!nestedEnums.contains(em.fullProtoName())) topEnums.add(em);
         }
+        topEnums.sort(Comparator.comparing(EnumModel::fullProtoName));
+        for (EnumModel em : topEnums) {
+            String nsPrefix = cppNamespacePrefix(em.cppQualifiedName());
+            String unique = allocateUniqueFlatName(usedByNs, nsPrefix, em.cppSimpleName());
+            flatEnumSimple.put(em.fullProtoName(), unique);
+            flatEnumQualified.put(em.fullProtoName(), nsPrefix + unique);
+        }
+
+        List<MessageModel> topMsgs = new ArrayList<>();
         for (MessageModel m : schema.messagesByFullName().values()) {
-            if (!nestedMsgs.contains(m.fullProtoName())) {
-                indexFlatMessageRecursive(m, m.cppSimpleName(), m.cppQualifiedName());
-            }
+            if (!nestedMsgs.contains(m.fullProtoName())) topMsgs.add(m);
+        }
+        topMsgs.sort(Comparator.comparing(MessageModel::fullProtoName));
+        for (MessageModel m : topMsgs) {
+            String nsPrefix = cppNamespacePrefix(m.cppQualifiedName());
+            String unique = allocateUniqueFlatName(usedByNs, nsPrefix, m.cppSimpleName());
+            flatMsgSimple.put(m.fullProtoName(), unique);
+            flatMsgQualified.put(m.fullProtoName(), nsPrefix + unique);
+        }
+
+        for (MessageModel m : topMsgs) {
+            String nsPrefix = cppNamespacePrefix(m.cppQualifiedName());
+            indexNestedFlatNamesRecursive(m, flatMsgSimple.get(m.fullProtoName()), nsPrefix, usedByNs);
         }
     }
 
-    private void indexFlatMessageRecursive(MessageModel m, String simple, String qualified) {
-        flatMsgSimple.put(m.fullProtoName(), simple);
-        flatMsgQualified.put(m.fullProtoName(), qualified);
-        for (EnumModel ne : m.nestedEnums()) {
-            flatEnumSimple.put(ne.fullProtoName(), simple + "__lp_" + ne.cppSimpleName());
-            flatEnumQualified.put(ne.fullProtoName(), qualified + "__lp_" + ne.cppSimpleName());
+    private void indexNestedFlatNamesRecursive(
+            MessageModel parent, String parentFlatSimple, String nsPrefix, Map<String, Set<String>> usedByNs) {
+        List<EnumModel> sortedEnums = new ArrayList<>(parent.nestedEnums());
+        sortedEnums.sort(Comparator.comparing(EnumModel::fullProtoName));
+        for (EnumModel ne : sortedEnums) {
+            String candidate = parentFlatSimple + "__lp_" + ne.cppSimpleName();
+            String unique = allocateUniqueFlatName(usedByNs, nsPrefix, candidate);
+            flatEnumSimple.put(ne.fullProtoName(), unique);
+            flatEnumQualified.put(ne.fullProtoName(), nsPrefix + unique);
         }
-        for (MessageModel nm : m.nestedMessages()) {
-            indexFlatMessageRecursive(nm, simple + "__lp_" + nm.cppSimpleName(), qualified + "__lp_" + nm.cppSimpleName());
+
+        List<MessageModel> sortedMsgs = new ArrayList<>(parent.nestedMessages());
+        sortedMsgs.sort(Comparator.comparing(MessageModel::fullProtoName));
+        for (MessageModel nm : sortedMsgs) {
+            String candidate = parentFlatSimple + "__lp_" + nm.cppSimpleName();
+            String unique = allocateUniqueFlatName(usedByNs, nsPrefix, candidate);
+            flatMsgSimple.put(nm.fullProtoName(), unique);
+            flatMsgQualified.put(nm.fullProtoName(), nsPrefix + unique);
+            indexNestedFlatNamesRecursive(nm, unique, nsPrefix, usedByNs);
+        }
+    }
+
+    private static String cppNamespacePrefix(String qualifiedName) {
+        int sep = qualifiedName.lastIndexOf("::");
+        return sep >= 0 ? qualifiedName.substring(0, sep + 2) : "";
+    }
+
+    private static String allocateUniqueFlatName(Map<String, Set<String>> usedByNs, String nsPrefix, String candidate) {
+        Set<String> used = usedByNs.computeIfAbsent(nsPrefix, k -> new HashSet<>());
+        if (used.add(candidate)) {
+            return candidate;
+        }
+        int suffix = 2;
+        while (true) {
+            String alt = candidate + "__" + suffix;
+            if (used.add(alt)) {
+                return alt;
+            }
+            suffix++;
         }
     }
 
@@ -224,10 +274,10 @@ public final class Cpp20ViewEmitter {
 
         // Nested enum & message type aliases (pointing to flat namespace-scope types so arbitrary forward refs compile!)
         for (EnumModel ne : mm.nestedEnums()) {
-            w.line("using " + ne.cppSimpleName() + " = " + flatSimple(ne) + ";");
+            w.line("using " + ne.cppSimpleName() + " = " + flatEnumQualified.getOrDefault(ne.fullProtoName(), flatSimple(ne)) + ";");
         }
         for (MessageModel nm : mm.nestedMessages()) {
-            w.line("using " + nm.cppSimpleName() + " = " + flatSimple(nm) + ";");
+            w.line("using " + nm.cppSimpleName() + " = " + flatMsgQualified.getOrDefault(nm.fullProtoName(), flatSimple(nm)) + ";");
         }
         if (!mm.nestedEnums().isEmpty() || !mm.nestedMessages().isEmpty()) {
             w.blankLine();
@@ -283,12 +333,14 @@ public final class Cpp20ViewEmitter {
         }
         w.blankLine();
         if (config.unknownFieldsMode() == UnknownFieldsMode.DROP) {
-            w.line("size_t max_serialized_size() const;");
+            w.line("size_t max_serialized_size();");
+            w.line("size_t write_to_buffer(uint8_t* out_buf, size_t cap);");
+            w.line("std::string to_string();");
         } else {
             w.line("size_t max_serialized_size() const noexcept;");
+            w.line("size_t write_to_buffer(uint8_t* out_buf, size_t cap) const;");
+            w.line("std::string to_string() const;");
         }
-        w.line("size_t write_to_buffer(uint8_t* out_buf, size_t cap) const;");
-        w.line("std::string to_string() const;");
         w.line("void write_spliced_to(::lazyproto::WireWriter& w) const noexcept;");
         w.line("void apply_in_place_patches(uint8_t* target, uint32_t base_offset) const noexcept;");
         if (mm.isEagerLeafCandidate()) {
@@ -1616,11 +1668,12 @@ public final class Cpp20ViewEmitter {
     }
 
     private void emitCppSerializationDefs(CodeWriter w, MessageModel mm, String scope) {
+        boolean isDrop = config.unknownFieldsMode() == UnknownFieldsMode.DROP;
         // max_serialized_size
         w.blankLine();
-        if (config.unknownFieldsMode() == UnknownFieldsMode.DROP) {
-            w.openBlock("inline size_t " + scope + "::max_serialized_size() const");
-            w.line("const_cast<" + scope + "*>(this)->strip_unknowns_deep();");
+        if (isDrop) {
+            w.openBlock("inline size_t " + scope + "::max_serialized_size()");
+            w.line("strip_unknowns_deep();");
         } else {
             w.openBlock("inline size_t " + scope + "::max_serialized_size() const noexcept");
         }
@@ -1649,7 +1702,9 @@ public final class Cpp20ViewEmitter {
                 }
                 case REPEATED -> {
                     w.openBlock("if (" + dirtyCond + ")");
-                    if (f.type() == FieldType.MESSAGE || f.type().isStringOrBytes()) {
+                    if (f.type() == FieldType.MESSAGE) {
+                        w.line("sz += " + fn + "_slot_." + (isDrop ? "max_extra_serialized_size_mut(" : "max_extra_serialized_size(") + ts + "U);");
+                    } else if (f.type().isStringOrBytes()) {
                         w.line("sz += " + fn + "_slot_.max_extra_serialized_size(" + ts + "U);");
                     } else {
                         w.line("sz += " + fn + "_slot_.compute_serialized_size(" + ts + "U, " + f.isPacked() + ");");
@@ -1658,7 +1713,7 @@ public final class Cpp20ViewEmitter {
                 }
                 case MAP -> {
                     w.openBlock("if (" + dirtyCond + ")");
-                    w.line("sz += " + fn + "_slot_.max_extra_serialized_size(" + ts + "U);");
+                    w.line("sz += " + fn + "_slot_." + (isDrop ? "max_extra_serialized_size_mut(" : "max_extra_serialized_size(") + ts + "U);");
                     w.closeBlock();
                 }
             }
@@ -1668,7 +1723,7 @@ public final class Cpp20ViewEmitter {
 
         // write_to_buffer
         w.blankLine();
-        w.openBlock("inline size_t " + scope + "::write_to_buffer(uint8_t* out_buf, size_t cap) const");
+        w.openBlock("inline size_t " + scope + "::write_to_buffer(uint8_t* out_buf, size_t cap)" + (isDrop ? "" : " const"));
         w.line("size_t needed = max_serialized_size();");
         w.line("if (needed > cap) throw std::runtime_error(\"Output buffer too small\");");
         w.openBlock("if (is_clean())");
@@ -1687,7 +1742,7 @@ public final class Cpp20ViewEmitter {
 
         // to_string
         w.blankLine();
-        w.openBlock("inline std::string " + scope + "::to_string() const");
+        w.openBlock("inline std::string " + scope + "::to_string()" + (isDrop ? "" : " const"));
         w.line("size_t cap = max_serialized_size();");
         w.line("std::string out(cap, '\\0');");
         w.line("if (cap == 0U) return out;");

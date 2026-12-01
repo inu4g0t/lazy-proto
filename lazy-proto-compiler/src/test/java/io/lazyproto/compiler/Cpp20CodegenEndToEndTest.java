@@ -32,6 +32,7 @@ public class Cpp20CodegenEndToEndTest {
     private static Path repoProtoDir;
     private static Path testProtoDir;
     private static Path cppIncludeDir;
+    private static boolean hasGxx;
     private static boolean hasGxxAndLibProtobuf;
 
     @BeforeAll
@@ -40,7 +41,8 @@ public class Cpp20CodegenEndToEndTest {
         testProtoDir = Path.of(System.getProperty("lazyproto.test.proto"));
         cppIncludeDir = Path.of(System.getProperty("lazyproto.cpp.include"));
         systemProtoc = Path.of("/usr/bin/protoc");
-        hasGxxAndLibProtobuf = Files.isExecutable(systemProtoc) && canRun("g++", "--version");
+        hasGxx = canRun("g++", "--version");
+        hasGxxAndLibProtobuf = hasGxx && Files.isExecutable(systemProtoc);
     }
 
     @Test
@@ -179,6 +181,29 @@ public class Cpp20CodegenEndToEndTest {
                   int32 strip_unknowns_deep = 4;
                 }
 
+                // Issue #13-5: flat nested naming collision (__lp_ in user type name + message/enum collision)
+                message OuterCollision {
+                  message A {
+                    message B {
+                      int32 x = 1;
+                    }
+                    enum E {
+                      E_ZERO = 0;
+                      E_ONE = 1;
+                    }
+                  }
+                  message A__lp_B {
+                    int32 y = 1;
+                  }
+                  message A__lp_E {
+                    int32 z = 1;
+                  }
+                  A.B ab = 1;
+                  A__lp_B alb = 2;
+                  A.E ae = 3;
+                  A__lp_E ale = 4;
+                }
+
                 // Issues #8, #9, #11
                 message Pair {
                   int32 a = 1;
@@ -238,7 +263,7 @@ public class Cpp20CodegenEndToEndTest {
             Files.writeString(genDrop.resolve("drop_" + f.getName()), f.getContent(), StandardCharsets.UTF_8);
         }
 
-        Assumptions.assumeTrue(hasGxxAndLibProtobuf, "g++ not available");
+        Assumptions.assumeTrue(hasGxx, "g++ not available");
 
         Path harness = tmp.resolve("issue11_cpp_test.cpp");
         Files.writeString(harness, """
@@ -247,8 +272,36 @@ public class Cpp20CodegenEndToEndTest {
                 #include <iostream>
                 #include <stdexcept>
                 #include <string>
+                #include <type_traits>
                 #include "issue11_cpp.lazy.hpp"
                 #include "drop_issue11_cpp.lazy.hpp"
+
+                template <typename T>
+                concept HasConstToString = requires(const T& v) { v.to_string(); };
+                template <typename T>
+                concept HasConstMaxSize = requires(const T& v) { v.max_serialized_size(); };
+                template <typename T>
+                concept HasConstWriteToBuffer = requires(const T& v, uint8_t* b) { v.write_to_buffer(b, 0); };
+
+                // Issue #13-6: DROP mode serialization entrypoints must NOT be const (no const_cast UB on true const objects)
+                static_assert(!HasConstToString<issue11::cpp::dropns::DropParentView>,
+                              "DROP mode to_string() must be non-const");
+                static_assert(!HasConstMaxSize<issue11::cpp::dropns::DropParentView>,
+                              "DROP mode max_serialized_size() must be non-const");
+                static_assert(!HasConstWriteToBuffer<issue11::cpp::dropns::DropParentView>,
+                              "DROP mode write_to_buffer() must be non-const");
+                // PRESERVE mode remains const
+                static_assert(HasConstToString<issue11::cpp::lazy::PairView>,
+                              "PRESERVE mode to_string() must remain const");
+                static_assert(HasConstMaxSize<issue11::cpp::lazy::PairView>,
+                              "PRESERVE mode max_serialized_size() must remain const");
+                // Issue #13-5: Colliding nested names must map to distinct C++ types
+                static_assert(!std::is_same_v<issue11::cpp::lazy::OuterCollisionView::A::B,
+                                              issue11::cpp::lazy::OuterCollisionView::A__lp_B>,
+                              "OuterCollision.A.B and OuterCollision.A__lp_B must be distinct C++ types");
+                static_assert(!std::is_same_v<issue11::cpp::lazy::OuterCollisionView::A::E,
+                                              issue11::cpp::lazy::OuterCollisionView::A__lp_E>,
+                              "OuterCollision.A.E and OuterCollision.A__lp_E must be distinct C++ types");
 
                 #define CHECK(expr) do { if (!(expr)) { \\
                     std::cerr << "CHECK FAILED at line " << __LINE__ << ": " #expr << "\\n"; return 1; \\
@@ -274,6 +327,35 @@ public class Cpp20CodegenEndToEndTest {
                         issue11::cpp::lazy::FirstView f2;
                         f2.wrap(fw);
                         CHECK(f2.inner().tag() == "cross-nested");
+                    }
+
+                    // #13-5: Flat nested name collision round-trip
+                    {
+                        issue11::cpp::lazy::OuterCollisionView oc;
+                        oc.init_scratch();
+                        oc.ab().set_x(11);
+                        oc.alb().set_y(22);
+                        oc.set_ae(issue11::cpp::lazy::OuterCollisionView::A::E::E_ONE);
+                        oc.ale().set_z(33);
+                        std::string w = oc.to_string();
+                        issue11::cpp::lazy::OuterCollisionView oc2;
+                        oc2.wrap(w);
+                        CHECK(oc2.ab().x() == 11);
+                        CHECK(oc2.alb().y() == 22);
+                        CHECK(oc2.ae() == issue11::cpp::lazy::OuterCollisionView::A::E::E_ONE);
+                        CHECK(oc2.ale().z() == 33);
+                    }
+
+                    // #13-6: DROP mode default-constructed empty instance + repeated child max_extra_serialized_size_mut
+                    {
+                        issue11::cpp::dropns::DropParentView empty_dp;
+                        CHECK(empty_dp.max_serialized_size() == 0);
+                        CHECK(empty_dp.to_string().empty());
+                        empty_dp.add_items().set_x(99);
+                        std::string out_mut = empty_dp.to_string();
+                        issue11::cpp::dropns::DropParentView check_dp;
+                        check_dp.wrap(out_mut);
+                        CHECK(check_dp.items_count() == 1 && check_dp.items(0).x() == 99);
                     }
 
                     // #12b: Internal helper name collision fields
