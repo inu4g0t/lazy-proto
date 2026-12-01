@@ -54,8 +54,8 @@ test-ndebug: tests/test_main.cpp $(GEN_ORDER_SRCS) $(HEADERS)
 	./test_cpp_ndebug
 
 test-asan: tests/test_main.cpp $(GEN_ORDER_SRCS) $(HEADERS)
-	$(CXX) -O1 -g -std=c++20 -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer $(INCLUDES) tests/test_main.cpp $(GEN_ORDER_SRCS) -lprotobuf -o test_cpp_asan
-	./test_cpp_asan
+	$(CXX) -O1 -g -std=c++20 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer $(INCLUDES) tests/test_main.cpp $(GEN_ORDER_SRCS) -lprotobuf -o test_cpp_asan
+	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./test_cpp_asan
 
 clean:
 	rm -rf $(GEN_DIR) test_cpp test_cpp_ndebug test_cpp_asan benchmark_cpp benchmark_open_cpp benchmark_cpp_ndebug benchmark_cpp_asan

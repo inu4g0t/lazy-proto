@@ -60,6 +60,8 @@ public:
         std::vector<uint32_t> repeated_tape_indices;
         std::vector<uint32_t> repeated_child_pool_indices;
         uint32_t rep_dirty_count = 0;
+        uint64_t field_version = 0;
+        uint64_t sub_view_field_version = UINT64_MAX;
     };
 
     WireView() noexcept { reset_internal(nullptr, 0); }
@@ -236,7 +238,8 @@ public:
                 && !fc.repeated_child_pool_indices.empty() && fc.repeated_child_pool_indices[0] != UINT32_MAX) {
             return *child_pool_[fc.repeated_child_pool_indices[0]];
         }
-        if (fc.child_pool_idx != UINT32_MAX && fc.state != FieldState::REPEATED_PATCHED) {
+        if (fc.child_pool_idx != UINT32_MAX
+                && (fc.state != FieldState::REPEATED_PATCHED || fc.sub_view_field_version == fc.field_version)) {
             return *child_pool_[fc.child_pool_idx];
         }
         WireView* child = (fc.child_pool_idx != UINT32_MAX)
@@ -286,6 +289,7 @@ public:
         child->parent_ = this;
         child->parent_field_ = field_number;
         child->parent_repeated_idx_ = -1;
+        fc.sub_view_field_version = fc.field_version;
         if (fc.state != FieldState::SCALAR_OVERRIDE && fc.state != FieldState::REPEATED_PATCHED) {
             fc.kind = CacheKind::SUBVIEW;
             fc.decoded = true;
@@ -314,8 +318,7 @@ public:
         if (fc.state == FieldState::REPEATED_PATCHED && idx < fc.repeated_child_pool_indices.size()) {
             uint32_t pidx = fc.repeated_child_pool_indices[idx];
             if (pidx != UINT32_MAX && !child_pool_[pidx]->is_clean()) {
-                child_pool_[pidx]->merge_to(fc.materialized_sub_tmp);
-                return fc.materialized_sub_tmp;
+                return child_pool_[pidx]->cached_encoded_view();
             }
         }
         uint32_t t_idx = fc.repeated_tape_indices[idx];
@@ -611,6 +614,8 @@ private:
             fc.repeated_tape_indices.clear();
             fc.repeated_child_pool_indices.clear();
             fc.rep_dirty_count = 0;
+            fc.field_version = 0;
+            fc.sub_view_field_version = UINT64_MAX;
         }
         slot_count_ = 0;
         arena_.reset();
@@ -791,6 +796,7 @@ private:
         if (s < 0) return;
         FieldCache& fc = slots_[static_cast<size_t>(s)];
         if (rep_idx >= 0) {
+            fc.field_version++;
             if (fc.state != FieldState::REPEATED_PATCHED) {
                 leave_current_state(fc, false, true);
                 fc.state = FieldState::REPEATED_PATCHED;

@@ -338,37 +338,43 @@ public:
     template <uint32_t InlineCap>
     void ensure_decoded(const uint8_t* buf, const TapeStorage<InlineCap>& tape) {
         if (decoded_) return;
-        decoded_ = true;
         values_.clear();
-        for (uint32_t idx : chunk_tape_idx_) {
-            const TapeEntry& e = tape[idx];
-            uint32_t off = e.value_offset();
-            uint32_t end = e.record_end;
-            if (e.wire_type() == WIRETYPE_LENGTH_DELIMITED) {
-                if constexpr (Kind == ScalarKind::FIXED32 || Kind == ScalarKind::SFIXED32 || Kind == ScalarKind::FLOAT) {
-                    if (((end - off) & 3U) != 0U) throw std::runtime_error("Truncated packed 32-bit field");
-                    for (uint32_t p = off; p < end; p += 4U) {
-                        values_.push_back(static_cast<StorageT>(read_one(buf, p)));
-                    }
-                } else if constexpr (Kind == ScalarKind::FIXED64 || Kind == ScalarKind::SFIXED64 || Kind == ScalarKind::DOUBLE) {
-                    if (((end - off) & 7U) != 0U) throw std::runtime_error("Truncated packed 64-bit field");
-                    for (uint32_t p = off; p < end; p += 8U) {
-                        values_.push_back(static_cast<StorageT>(read_one(buf, p)));
+        try {
+            for (uint32_t idx : chunk_tape_idx_) {
+                const TapeEntry& e = tape[idx];
+                uint32_t off = e.value_offset();
+                uint32_t end = e.record_end;
+                if (e.wire_type() == WIRETYPE_LENGTH_DELIMITED) {
+                    if constexpr (Kind == ScalarKind::FIXED32 || Kind == ScalarKind::SFIXED32 || Kind == ScalarKind::FLOAT) {
+                        if (((end - off) & 3U) != 0U) throw std::runtime_error("Truncated packed 32-bit field");
+                        for (uint32_t p = off; p < end; p += 4U) {
+                            values_.push_back(static_cast<StorageT>(read_one(buf, p)));
+                        }
+                    } else if constexpr (Kind == ScalarKind::FIXED64 || Kind == ScalarKind::SFIXED64 || Kind == ScalarKind::DOUBLE) {
+                        if (((end - off) & 7U) != 0U) throw std::runtime_error("Truncated packed 64-bit field");
+                        for (uint32_t p = off; p < end; p += 8U) {
+                            values_.push_back(static_cast<StorageT>(read_one(buf, p)));
+                        }
+                    } else {
+                        uint32_t p = off;
+                        while (p < end) {
+                            uint32_t next = 0;
+                            if (!skip_varint_swar_checked(buf, p, end, next)) {
+                                throw std::runtime_error("Truncated packed varint element");
+                            }
+                            values_.push_back(static_cast<StorageT>(read_one(buf, p)));
+                            p = next;
+                        }
                     }
                 } else {
-                    uint32_t p = off;
-                    while (p < end) {
-                        uint32_t next = 0;
-                        if (!skip_varint_swar_checked(buf, p, end, next)) {
-                            throw std::runtime_error("Truncated packed varint element");
-                        }
-                        values_.push_back(static_cast<StorageT>(read_one(buf, p)));
-                        p = next;
-                    }
+                    values_.push_back(static_cast<StorageT>(read_one(buf, off)));
                 }
-            } else {
-                values_.push_back(static_cast<StorageT>(read_one(buf, off)));
             }
+            decoded_ = true;
+        } catch (...) {
+            values_.clear();
+            decoded_ = false;
+            throw;
         }
     }
 

@@ -957,6 +957,36 @@ void run_correctness_tests() {
             LP_CHECK(wd2.ParseFromArray(ws2->data(), static_cast<int>(ws2->size())));
             LP_CHECK(wd1.user().city() == "SH" && wd2.user().city() == "CHENGDU");
         }
+
+        // (g) Issue #11-2 C++: get_repeated_bytes on two dirty items must NOT alias each other
+        {
+            const uint8_t two[] = {0x32, 0x02, 0x18, 0x01, 0x32, 0x02, 0x18, 0x02};
+            WireView p(two, sizeof(two));
+            p.repeated_sub(6, 0).set_int32(3, 3);
+            p.repeated_sub(6, 1).set_int32(3, 4);
+            std::string_view v0 = p.get_repeated_bytes(6, 0);
+            std::string v0_copy(v0);
+            std::string_view v1 = p.get_repeated_bytes(6, 1);
+            LP_CHECK(v0 == v0_copy);
+            LP_CHECK(v0.size() == 2 && static_cast<uint8_t>(v0[0]) == 0x18 && static_cast<uint8_t>(v0[1]) == 0x03);
+            LP_CHECK(v1.size() == 2 && static_cast<uint8_t>(v1[0]) == 0x18 && static_cast<uint8_t>(v1[1]) == 0x04);
+        }
+
+        // (h) Issue #11-3 C++: repeat sub(5) read under REPEATED_PATCHED must NOT unbind grandchild view
+        {
+            const uint8_t split_grand[] = {0x2A, 0x04, 0x0A, 0x02, 0x08, 0x01, 0x2A, 0x02, 0x18, 0x01};
+            WireView gp(split_grand, sizeof(split_grand));
+            gp.repeated_sub(5, 0).set_int32(2, 9);
+            WireView& nested = gp.sub(5).sub(1);
+            (void)gp.sub(5);
+            nested.set_int32(1, 2);
+            std::string out;
+            gp.merge_to(out);
+            WireView reparsed(reinterpret_cast<const uint8_t*>(out.data()), out.size());
+            LP_CHECK(reparsed.sub(5).sub(1).get_int32(1) == 2);
+            LP_CHECK(reparsed.sub(5).get_int32(2) == 9);
+            LP_CHECK(reparsed.sub(5).get_int32(3) == 1);
+        }
     }
 
     std::printf("[Correctness] All C++20 Lower-Level vs Official libprotobuf checks & fuzzers PASSED.\n\n");
