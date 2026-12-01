@@ -347,6 +347,18 @@ public final class RawOrderEnvelope {
         return user;
     }
 
+    /**
+     * Ensures the singular {@code user} submessage is marked present without overwriting any existing
+     * {@code user} fields (used when merging an explicit empty submessage such as {@code 2a 00}).
+     */
+    public RawUserProfile ensureUserPresent() {
+        RawUserProfile u = user();
+        if ((presentMask & BIT_USER) == 0) {
+            onUserMutated();
+        }
+        return u;
+    }
+
     public int getItemsCount() {
         ensureScanned();
         return itemCount + appendedItemCount;
@@ -1079,6 +1091,43 @@ public final class RawOrderEnvelope {
             ensureScanned();
         }
 
+        /**
+         * Extracts raw wire bytes for all unknown records (unknown field numbers or mismatched wire types)
+         * in this {@code UserProfile} so Mode 2 {@code mergeFrom(Message)} preserves submessage unknowns.
+         */
+        public byte[] extractUnknownFieldsBytes() {
+            ensureScanned();
+            int total = 0;
+            for (int i = 0; i < tape.tapeCount; i++) {
+                if (isUnknownRecord(i)) {
+                    total += tape.recordEnd(i) - tape.tagOffset(i);
+                }
+            }
+            if (total == 0) return WireTape.EMPTY_BYTES;
+            byte[] out = new byte[total];
+            int pos = 0;
+            for (int i = 0; i < tape.tapeCount; i++) {
+                if (isUnknownRecord(i)) {
+                    int off = tape.tagOffset(i);
+                    int len = tape.recordEnd(i) - off;
+                    System.arraycopy(tape.buf, off, out, pos, len);
+                    pos += len;
+                }
+            }
+            return out;
+        }
+
+        private boolean isUnknownRecord(int tapeIdx) {
+            int fn = tape.fieldNumber(tapeIdx);
+            int wt = tape.wireType(tapeIdx);
+            return switch (fn) {
+                case 1, 3 -> wt != WireFormat.WIRETYPE_VARINT;
+                case 4 -> wt != WireFormat.WIRETYPE_FIXED64;
+                case 2, 5 -> wt != WireFormat.WIRETYPE_LENGTH_DELIMITED;
+                default -> true;
+            };
+        }
+
         private void ensureScanned() {
             if (!tape.scanned) {
                 tape.scanned = true;
@@ -1536,6 +1585,42 @@ public final class RawOrderEnvelope {
 
         public void validateDeep() {
             ensureScanned();
+        }
+
+        /**
+         * Extracts raw wire bytes for all unknown records (unknown field numbers or mismatched wire types)
+         * in this {@code LineItem} so Mode 2 {@code mergeFrom(Message)} preserves submessage unknowns.
+         */
+        public byte[] extractUnknownFieldsBytes() {
+            ensureScanned();
+            int total = 0;
+            for (int i = 0; i < tape.tapeCount; i++) {
+                if (isUnknownRecord(i)) {
+                    total += tape.recordEnd(i) - tape.tagOffset(i);
+                }
+            }
+            if (total == 0) return WireTape.EMPTY_BYTES;
+            byte[] out = new byte[total];
+            int pos = 0;
+            for (int i = 0; i < tape.tapeCount; i++) {
+                if (isUnknownRecord(i)) {
+                    int off = tape.tagOffset(i);
+                    int len = tape.recordEnd(i) - off;
+                    System.arraycopy(tape.buf, off, out, pos, len);
+                    pos += len;
+                }
+            }
+            return out;
+        }
+
+        private boolean isUnknownRecord(int tapeIdx) {
+            int fn = tape.fieldNumber(tapeIdx);
+            int wt = tape.wireType(tapeIdx);
+            return switch (fn) {
+                case 1, 3, 4 -> wt != WireFormat.WIRETYPE_VARINT;
+                case 2, 5 -> wt != WireFormat.WIRETYPE_LENGTH_DELIMITED;
+                default -> true;
+            };
         }
 
         private void ensureScanned() {

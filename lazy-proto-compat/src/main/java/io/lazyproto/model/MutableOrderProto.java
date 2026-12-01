@@ -2,8 +2,8 @@ package io.lazyproto.model;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
-import com.google.protobuf.Message;
 import com.google.protobuf.MessageLite;
+import com.google.protobuf.MessageOrBuilder;
 import com.google.protobuf.UnknownFieldSet;
 import io.lazyproto.core.RawOrderEnvelope;
 import io.lazyproto.core.RawOrderEnvelope.RawLineItem;
@@ -32,6 +32,29 @@ import java.util.List;
  */
 public final class MutableOrderProto {
     private MutableOrderProto() {}
+
+    static byte[] extractUnknowns(Object other) {
+        if (other instanceof MutableOrderEnvelope m) {
+            return m.raw.extractUnknownFieldsBytes();
+        }
+        if (other instanceof MutableUserProfile m) {
+            return m.raw.extractUnknownFieldsBytes();
+        }
+        if (other instanceof MutableLineItem m) {
+            return m.raw.extractUnknownFieldsBytes();
+        }
+        if (other instanceof MessageOrBuilder mob) {
+            try {
+                UnknownFieldSet ufs = mob.getUnknownFields();
+                if (ufs != null && !ufs.asMap().isEmpty()) {
+                    return ufs.toByteArray();
+                }
+            } catch (UnsupportedOperationException ignored) {
+                // Lazy messages disable UnknownFieldSet object materialization
+            }
+        }
+        return new byte[0];
+    }
 
     // =========================================================================
     // 1. MutableUserProfile (Message + Builder + OrBuilder)
@@ -168,6 +191,14 @@ public final class MutableOrderProto {
             if (Double.doubleToRawLongBits(src.getScore()) != 0L) setScore(src.getScore());
             String email = src.getEmail();
             if (!email.isEmpty()) setEmail(email);
+            byte[] unk = extractUnknowns(src);
+            if (unk.length > 0) {
+                try {
+                    mergeFrom(unk, 0, unk.length);
+                } catch (InvalidProtocolBufferException e) {
+                    throw new IllegalArgumentException(e);
+                }
+            }
         }
 
         // ---- UserProfileOrBuilder Getters ----
@@ -324,6 +355,14 @@ public final class MutableOrderProto {
             if (src.getPriceCents() != 0L) setPriceCents(src.getPriceCents());
             String desc = src.getDescription();
             if (!desc.isEmpty()) setDescription(desc);
+            byte[] unk = extractUnknowns(src);
+            if (unk.length > 0) {
+                try {
+                    mergeFrom(unk, 0, unk.length);
+                } catch (InvalidProtocolBufferException e) {
+                    throw new IllegalArgumentException(e);
+                }
+            }
         }
 
         // ---- LineItemOrBuilder Getters ----
@@ -471,20 +510,13 @@ public final class MutableOrderProto {
         @Override
         protected void mergeFromTypedMessage(MessageLite other) {
             if (other instanceof OrderEnvelopeOrBuilder src) {
-                byte[] unk = extractUnknowns(other);
-                if (unk.length > 0) {
-                    try {
-                        mergeFrom(unk, 0, unk.length);
-                    } catch (InvalidProtocolBufferException e) {
-                        throw new IllegalArgumentException(e);
-                    }
-                }
                 if (src.getOrderId() != 0L) setOrderId(src.getOrderId());
                 String buyer = src.getBuyerName();
                 if (!buyer.isEmpty()) setBuyerName(buyer);
                 if (src.getStatus() != 0) setStatus(src.getStatus());
                 if (src.getUpdatedAtFixed64() != 0L) setUpdatedAtFixed64(src.getUpdatedAtFixed64());
                 if (src.hasUser()) {
+                    raw.ensureUserPresent();
                     getUserBuilder().mergeFromOrBuilder(src.getUserOrBuilder());
                 }
                 int n = src.getItemsCount();
@@ -498,6 +530,14 @@ public final class MutableOrderProto {
                 String trace = src.getTraceId();
                 if (!trace.isEmpty()) setTraceId(trace);
                 if (src.getTotalCents() != 0L) setTotalCents(src.getTotalCents());
+                byte[] unk = extractUnknowns(other);
+                if (unk.length > 0) {
+                    try {
+                        mergeFrom(unk, 0, unk.length);
+                    } catch (InvalidProtocolBufferException e) {
+                        throw new IllegalArgumentException(e);
+                    }
+                }
                 return;
             }
             byte[] bytes = other.toByteArray();
@@ -508,23 +548,6 @@ public final class MutableOrderProto {
                     throw new IllegalArgumentException(e);
                 }
             }
-        }
-
-        private static byte[] extractUnknowns(MessageLite other) {
-            if (other instanceof MutableOrderEnvelope m) {
-                return m.raw.extractUnknownFieldsBytes();
-            }
-            if (other instanceof Message msg) {
-                try {
-                    UnknownFieldSet ufs = msg.getUnknownFields();
-                    if (ufs != null && !ufs.asMap().isEmpty()) {
-                        return ufs.toByteArray();
-                    }
-                } catch (UnsupportedOperationException ignored) {
-                    // Lazy messages disable UnknownFieldSet object materialization
-                }
-            }
-            return new byte[0];
         }
 
         public RawOrderEnvelope raw() {

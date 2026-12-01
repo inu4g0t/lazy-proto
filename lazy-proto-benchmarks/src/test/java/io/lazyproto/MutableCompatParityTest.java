@@ -3,7 +3,10 @@ package io.lazyproto;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.CodedOutputStream;
 import com.google.protobuf.Message;
+import com.google.protobuf.MessageLite;
 import io.lazyproto.bench.proto.OrderEnvelope;
+import io.lazyproto.bench.proto.UserProfile;
+import io.lazyproto.model.MutableOrderProto.MutableLineItem;
 import io.lazyproto.model.MutableOrderProto.MutableOrderEnvelope;
 import io.lazyproto.model.MutableOrderProto.MutableUserProfile;
 import io.lazyproto.model.OrderInterfaces.OrderEnvelopeOrBuilder;
@@ -252,6 +255,87 @@ public class MutableCompatParityTest {
         java.lang.reflect.Field bufField = ext.getClass().getDeclaredField("buf");
         bufField.setAccessible(true);
         assertNull(bufField.get(ext), "sliceExtractor must clear buf reference immediately after extraction");
+    }
+
+    @Test
+    @DisplayName("Issue #13-1 & #13-2: Mode 2 empty submessage presence and submessage unknown-field preservation on mergeFrom")
+    void testIssue13Mode2EmptySubmessagePresenceAndSubmessageUnknowns() throws Exception {
+        // #13-1: Explicit empty user submessage (2a 00) merged from Mutable source via both Message & MessageLite
+        byte[] emptyUserWire = hex("2a00");
+        MutableOrderEnvelope emptyUserSrc = MutableOrderEnvelope.parseFrom(emptyUserWire);
+        assertTrue(emptyUserSrc.hasUser());
+
+        MutableOrderEnvelope dstMsg = MutableOrderEnvelope.newBuilder();
+        dstMsg.mergeFrom((Message) emptyUserSrc);
+        assertTrue(dstMsg.hasUser(), "mergeFrom(Message) must preserve explicit empty user presence");
+        assertArrayEquals(emptyUserWire, dstMsg.toByteArray());
+
+        MutableOrderEnvelope dstLite = MutableOrderEnvelope.newBuilder();
+        dstLite.mergeFrom((MessageLite) emptyUserSrc);
+        assertTrue(dstLite.hasUser(), "mergeFrom(MessageLite) must preserve explicit empty user presence");
+        assertArrayEquals(emptyUserWire, dstLite.toByteArray());
+
+        // Merging empty user into a target that ALREADY has a populated user must NOT clear existing fields
+        MutableOrderEnvelope existing = MutableOrderEnvelope.newBuilder();
+        existing.getUserBuilder().setCity("SH").setVipLevel(3);
+        existing.mergeFrom((Message) emptyUserSrc);
+        assertTrue(existing.hasUser());
+        assertEquals("SH", existing.getUser().getCity());
+        assertEquals(3, existing.getUser().getVipLevel());
+
+        // Control: official source
+        OrderEnvelope offEmptyUser = OrderEnvelope.parseFrom(emptyUserWire);
+        MutableOrderEnvelope dstOff = MutableOrderEnvelope.newBuilder();
+        dstOff.mergeFrom((Message) offEmptyUser);
+        assertTrue(dstOff.hasUser());
+        assertArrayEquals(emptyUserWire, dstOff.toByteArray());
+
+        // #13-2a: Standalone MutableUserProfile mergeFrom preserves unknown fields (both Message & MessageLite)
+        byte[] userWithUnk = hex("08073001"); // user_id=7, unknown field 6=1
+        MutableUserProfile srcUser = MutableUserProfile.parseFrom(userWithUnk);
+
+        MutableUserProfile dstUserMsg = MutableUserProfile.newBuilder();
+        dstUserMsg.mergeFrom((Message) srcUser);
+        assertArrayEquals(userWithUnk, dstUserMsg.toByteArray());
+
+        MutableUserProfile dstUserLite = MutableUserProfile.newBuilder();
+        dstUserLite.mergeFrom((MessageLite) srcUser);
+        assertArrayEquals(userWithUnk, dstUserLite.toByteArray());
+
+        // Target already has known field + existing unknown field 7=2 (38 02)
+        MutableUserProfile dstUserNonEmpty = MutableUserProfile.parseFrom(hex("1202424a3802")); // city="BJ", unk 7=2
+        dstUserNonEmpty.mergeFrom((Message) srcUser);
+        UserProfile decUser = UserProfile.parseFrom(dstUserNonEmpty.toByteArray());
+        assertEquals(7L, decUser.getUserId());
+        assertEquals("BJ", decUser.getCity());
+        assertEquals(1L, decUser.getUnknownFields().getField(6).getVarintList().get(0));
+        assertEquals(2L, decUser.getUnknownFields().getField(7).getVarintList().get(0));
+
+        // #13-2b: Standalone MutableLineItem mergeFrom preserves unknown fields
+        byte[] itemWithUnk = hex("08033005"); // item_id=3, unknown field 6=5
+        MutableLineItem srcItem = MutableLineItem.parseFrom(itemWithUnk);
+        MutableLineItem dstItemMsg = MutableLineItem.newBuilder();
+        dstItemMsg.mergeFrom((Message) srcItem);
+        assertArrayEquals(itemWithUnk, dstItemMsg.toByteArray());
+        MutableLineItem dstItemLite = MutableLineItem.newBuilder();
+        dstItemLite.mergeFrom((MessageLite) srcItem);
+        assertArrayEquals(itemWithUnk, dstItemLite.toByteArray());
+
+        // #13-2c: Root MutableOrderEnvelope recursive merge of user + items preserves submessage unknowns
+        // root1: user={city="BJ", unk 7=2}, items[0]={sku="A", unk 7=9}
+        // root2: user={user_id=7, unk 6=1}, items[0]={item_id=3, unk 6=5}
+        byte[] root1Wire = hex("2a061202424a380232051201413809");
+        byte[] root2Wire = hex("2a0408073001320408033005");
+
+        MutableOrderEnvelope mRoot = MutableOrderEnvelope.parseFrom(root1Wire);
+        mRoot.mergeFrom((Message) MutableOrderEnvelope.parseFrom(root2Wire));
+        OrderEnvelope actualMerged = OrderEnvelope.parseFrom(mRoot.toByteArray());
+
+        OrderEnvelope expectedMerged = OrderEnvelope.parseFrom(root1Wire).toBuilder()
+                .mergeFrom(OrderEnvelope.parseFrom(root2Wire))
+                .build();
+        assertEquals(expectedMerged, actualMerged,
+                "Root Mode 2 recursive merge must match official protobuf-java including nested unknowns");
     }
 
     private static byte[] hex(String s) {
