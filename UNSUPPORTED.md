@@ -16,6 +16,7 @@
 | **`proto2` `group` 类型** | `Type.TYPE_GROUP`（WireType 3 / 4） | 已废弃的历史分组编码，与长度前缀 O(1) 跳过模型不兼容 | 改为嵌套 `message` |
 | **`proto2` `extensions` / `extend`** | `extensionCount > 0` 或 `extensionRangeCount > 0` | 扩展字段需要全局 `ExtensionRegistry` 与动态槽位路由 | 使用 `proto3` 字段或 `google.protobuf.Any`（由官方 PB 解析） |
 | **Protobuf `Editions` (2023+)** | 非 `proto2` / `proto3` 语法 | 当前仅面向 `proto3` 及上述 `proto2` 子集 | 使用官方 `protoc` |
+| **C++20 保留内部命名空间 `lazyproto::detail`** | `target=cpp20` 最终解析出的目标命名空间为 `lazyproto::detail` 或 `lazyproto::detail::*`（无论来自 `package`、`cpp_namespace` 或 `cpp_namespace_suffix`），或在 `lazyproto` 命名空间下定义名为 `detail` 的顶层 `message`/`enum` | `::lazyproto::detail` 为 C++20 运行时（`generated_runtime.hpp`）及扁平嵌套类型隔离命名空间的保留边界，禁止用户代码落入该作用域以杜绝符号碰撞 | 使用其他 `package`，或通过 `cpp_namespace` / `cpp_namespace_suffix` / `class_suffix` 将用户类型映射到非保留命名空间 |
 
 > **说明**：编译器仍支持不含上述特性的 **`proto2` 合法子集**（`optional` 显式 presence、默认零值、`[packed = true]` / unpacked repeated、首项为 0 的 closed enum — 且 `JavaCoreEmitter` 对未声明枚举值严格按 unknown 策略过滤而不覆盖已知槽位或切换 oneof）。
 

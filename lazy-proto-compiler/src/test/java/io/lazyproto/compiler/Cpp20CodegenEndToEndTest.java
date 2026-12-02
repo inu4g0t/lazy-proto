@@ -839,6 +839,101 @@ public class Cpp20CodegenEndToEndTest {
                 "-I" + cppIncludeDir, "-I" + gnEnumDir,
                 gnEnumMain.toString(), "-o", gnEnumBin.toString());
         runCmd(gnEnumBin.toString());
+
+        // Issue #17: Reserved C++20 internal namespace boundary (`lazyproto::detail` & `lazyproto::detail::*` & `lazyproto::detail` top-level type)
+        // (a) package lazyproto.detail with message gen_nested + nested type
+        Path reservedPkgProto = batchProtoDir.resolve("reserved_pkg.proto");
+        Files.writeString(reservedPkgProto, """
+                syntax = "proto3";
+                package lazyproto.detail;
+                message gen_nested { int32 id = 1; }
+                message Outer { message A { int32 value = 1; } A child = 1; }
+                """, StandardCharsets.UTF_8);
+        Path reservedPkgDesc = tmp.resolve("reserved_pkg.pb");
+        runCmd(protocForDesc.toString(),
+                "--proto_path=" + batchProtoDir,
+                "--include_imports",
+                "--descriptor_set_out=" + reservedPkgDesc,
+                reservedPkgProto.toString());
+        FileDescriptorSet fdsResPkg = FileDescriptorSet.parseFrom(Files.readAllBytes(reservedPkgDesc));
+
+        CodeGeneratorResponse resPkgErr = ProtocGenLazyProtoMain.generate(CodeGeneratorRequest.newBuilder()
+                .setParameter("target=cpp20")
+                .addAllProtoFile(fdsResPkg.getFileList())
+                .addFileToGenerate("reserved_pkg.proto")
+                .build());
+        assertTrue(resPkgErr.hasError(), "package lazyproto.detail must be rejected at compile time");
+        assertTrue(resPkgErr.getError().contains("lazyproto::detail"), "Unexpected error: " + resPkgErr.getError());
+
+        // Same proto redirected to non-reserved cpp_namespace MUST succeed and compile cleanly!
+        CodeGeneratorResponse resPkgRedirectOk = ProtocGenLazyProtoMain.generate(CodeGeneratorRequest.newBuilder()
+                .setParameter("target=cpp20,cpp_namespace=safe_ns")
+                .addAllProtoFile(fdsResPkg.getFileList())
+                .addFileToGenerate("reserved_pkg.proto")
+                .build());
+        assertFalse(resPkgRedirectOk.hasError(), "Redirecting away from lazyproto::detail must succeed: " + resPkgRedirectOk.getError());
+
+        // (b) Explicit cpp_namespace=lazyproto::detail & cpp_namespace=lazyproto::detail::sub
+        CodeGeneratorResponse resExplicitNs = ProtocGenLazyProtoMain.generate(CodeGeneratorRequest.newBuilder()
+                .setParameter("target=cpp20,cpp_namespace=lazyproto::detail")
+                .addAllProtoFile(fdsVar.getFileList())
+                .addFileToGenerate("suffix_variants.proto")
+                .build());
+        assertTrue(resExplicitNs.hasError(), "cpp_namespace=lazyproto::detail must be rejected");
+
+        CodeGeneratorResponse resSubNs = ProtocGenLazyProtoMain.generate(CodeGeneratorRequest.newBuilder()
+                .setParameter("target=cpp20,cpp_namespace=lazyproto::detail::sub")
+                .addAllProtoFile(fdsVar.getFileList())
+                .addFileToGenerate("suffix_variants.proto")
+                .build());
+        assertTrue(resSubNs.hasError(), "cpp_namespace=lazyproto::detail::sub must be rejected");
+
+        // (c) cpp_namespace_suffix=detail on package lazyproto
+        Path lpPkgProto = batchProtoDir.resolve("lp_pkg.proto");
+        Files.writeString(lpPkgProto, "syntax = \"proto3\";\npackage lazyproto;\nenum gen_nested { GN0 = 0; }\n", StandardCharsets.UTF_8);
+        Path lpPkgDesc = tmp.resolve("lp_pkg.pb");
+        runCmd(protocForDesc.toString(),
+                "--proto_path=" + batchProtoDir,
+                "--include_imports",
+                "--descriptor_set_out=" + lpPkgDesc,
+                lpPkgProto.toString());
+        CodeGeneratorResponse resSuffixDetail = ProtocGenLazyProtoMain.generate(CodeGeneratorRequest.newBuilder()
+                .setParameter("target=cpp20,cpp_namespace_suffix=detail")
+                .addAllProtoFile(FileDescriptorSet.parseFrom(Files.readAllBytes(lpPkgDesc)).getFileList())
+                .addFileToGenerate("lp_pkg.proto")
+                .build());
+        assertTrue(resSuffixDetail.hasError(), "package lazyproto + cpp_namespace_suffix=detail must be rejected");
+
+        // (d) Default namespace (lazyproto) top-level message/enum named `detail`
+        Path detailMsgProto = batchProtoDir.resolve("detail_msg.proto");
+        Files.writeString(detailMsgProto, "syntax = \"proto3\";\nmessage detail { int32 x = 1; }\n", StandardCharsets.UTF_8);
+        Path detailMsgDesc = tmp.resolve("detail_msg.pb");
+        runCmd(protocForDesc.toString(),
+                "--proto_path=" + batchProtoDir,
+                "--include_imports",
+                "--descriptor_set_out=" + detailMsgDesc,
+                detailMsgProto.toString());
+        CodeGeneratorResponse resDetailMsg = ProtocGenLazyProtoMain.generate(CodeGeneratorRequest.newBuilder()
+                .setParameter("target=cpp20")
+                .addAllProtoFile(FileDescriptorSet.parseFrom(Files.readAllBytes(detailMsgDesc)).getFileList())
+                .addFileToGenerate("detail_msg.proto")
+                .build());
+        assertTrue(resDetailMsg.hasError(), "Top-level message detail in default namespace lazyproto must be rejected");
+
+        Path detailEnumProto = batchProtoDir.resolve("detail_enum.proto");
+        Files.writeString(detailEnumProto, "syntax = \"proto3\";\nenum detail { D0 = 0; }\n", StandardCharsets.UTF_8);
+        Path detailEnumDesc = tmp.resolve("detail_enum.pb");
+        runCmd(protocForDesc.toString(),
+                "--proto_path=" + batchProtoDir,
+                "--include_imports",
+                "--descriptor_set_out=" + detailEnumDesc,
+                detailEnumProto.toString());
+        CodeGeneratorResponse resDetailEnum = ProtocGenLazyProtoMain.generate(CodeGeneratorRequest.newBuilder()
+                .setParameter("target=cpp20")
+                .addAllProtoFile(FileDescriptorSet.parseFrom(Files.readAllBytes(detailEnumDesc)).getFileList())
+                .addFileToGenerate("detail_enum.proto")
+                .build());
+        assertTrue(resDetailEnum.hasError(), "Top-level enum detail in default namespace lazyproto must be rejected");
     }
 
     private static String buildCppTestHarness() {
