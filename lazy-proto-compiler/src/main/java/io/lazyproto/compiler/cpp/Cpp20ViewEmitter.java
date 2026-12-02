@@ -105,15 +105,29 @@ public final class Cpp20ViewEmitter {
     }
 
     /**
-     * Dedicated isolated namespace for all flattened nested types so top-level types
-     * (in {@code ::<userNs>}) and flattened nested types (in {@code ::lazyproto::gen_nested::...})
-     * occupy strictly disjoint C++ namespaces and can never collide.
+     * Dedicated isolated namespace inside {@code ::lazyproto::detail} (which already exists in
+     * {@code generated_runtime.hpp}, so ZERO new identifiers are added to {@code ::lazyproto} or
+     * any user namespace) keyed bijectively by {@code (classPrefix, classSuffix, userNs)}.
+     *
+     * <p>Guarantees zero collisions across:
+     * <ol>
+     *   <li>Top-level user types named {@code gen_nested} in the default {@code ::lazyproto} namespace.</li>
+     *   <li>Top-level vs flattened nested types (e.g. {@code OuterView__lp_A} vs {@code Outer.AView}).</li>
+     *   <li>Coexisting headers generated from the same schema with different {@code class_prefix}/{@code class_suffix}.</li>
+     *   <li>Cross-batch dependency/consumer generation with identical config.</li>
+     * </ol>
      */
-    private static String nestedCppNamespace(String userNs) {
+    private String nestedCppNamespace(String userNs) {
+        String variantTag = "p0" + escapeFlatSegment(config.classPrefix())
+                + "__lp_s0" + escapeFlatSegment(config.classSuffix());
         if (userNs == null || userNs.isEmpty()) {
-            return "lazyproto::gen_nested::global";
+            return "lazyproto::detail::gen_nested::" + variantTag + "::global";
         }
-        return "lazyproto::gen_nested::ns::" + userNs;
+        return "lazyproto::detail::gen_nested::" + variantTag + "::ns::" + userNs;
+    }
+
+    private static String escapeFlatSegment(String segment) {
+        return segment.replace("__lp", "__lpx");
     }
 
     /**
@@ -127,7 +141,7 @@ public final class Cpp20ViewEmitter {
         StringBuilder sb = new StringBuilder(trimmed.length() + parts.length * 5);
         for (int i = 0; i < parts.length; i++) {
             if (i > 0) sb.append("__lp_");
-            sb.append(parts[i].replace("__lp", "__lpx"));
+            sb.append(escapeFlatSegment(parts[i]));
         }
         return sb.toString();
     }

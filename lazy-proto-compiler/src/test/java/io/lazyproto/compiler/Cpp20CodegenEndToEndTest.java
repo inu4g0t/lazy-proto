@@ -660,6 +660,185 @@ public class Cpp20CodegenEndToEndTest {
                 "-I" + cppIncludeDir, "-I" + batchGenDir,
                 consumerMain.toString(), "-o", consumerBin.toString());
         runCmd(consumerBin.toString());
+
+        // Issue #16-1: Default namespace (::lazyproto) top-level message/enum named `gen_nested` + nested types
+        Path genNestedMsgProto = batchProtoDir.resolve("gen_nested_msg.proto");
+        Files.writeString(genNestedMsgProto, """
+                syntax = "proto3";
+                message gen_nested { int32 id = 1; }
+                message GnOuter {
+                  message A { int32 value = 1; }
+                  A child = 1;
+                }
+                """, StandardCharsets.UTF_8);
+        Path genNestedMsgDesc = tmp.resolve("gen_nested_msg.pb");
+        runCmd(protocForDesc.toString(),
+                "--proto_path=" + batchProtoDir,
+                "--include_imports",
+                "--descriptor_set_out=" + genNestedMsgDesc,
+                genNestedMsgProto.toString());
+        CodeGeneratorResponse respGnMsg = ProtocGenLazyProtoMain.generate(CodeGeneratorRequest.newBuilder()
+                .setParameter("target=cpp20")
+                .addAllProtoFile(FileDescriptorSet.parseFrom(Files.readAllBytes(genNestedMsgDesc)).getFileList())
+                .addFileToGenerate("gen_nested_msg.proto")
+                .build());
+        assertFalse(respGnMsg.hasError(), "gen_nested_msg codegen error: " + respGnMsg.getError());
+        for (CodeGeneratorResponse.File f : respGnMsg.getFileList()) {
+            Files.writeString(batchGenDir.resolve(f.getName()), f.getContent(), StandardCharsets.UTF_8);
+        }
+
+        Path genNestedEnumProto = batchProtoDir.resolve("gen_nested_enum.proto");
+        Files.writeString(genNestedEnumProto, """
+                syntax = "proto3";
+                enum gen_nested {
+                  GN_ZERO = 0;
+                  GN_ONE = 1;
+                }
+                message GnEnumOuter {
+                  message B { gen_nested e = 1; }
+                  B child = 1;
+                }
+                """, StandardCharsets.UTF_8);
+        Path genNestedEnumDesc = tmp.resolve("gen_nested_enum.pb");
+        runCmd(protocForDesc.toString(),
+                "--proto_path=" + batchProtoDir,
+                "--include_imports",
+                "--descriptor_set_out=" + genNestedEnumDesc,
+                genNestedEnumProto.toString());
+        CodeGeneratorResponse respGnEnum = ProtocGenLazyProtoMain.generate(CodeGeneratorRequest.newBuilder()
+                .setParameter("target=cpp20")
+                .addAllProtoFile(FileDescriptorSet.parseFrom(Files.readAllBytes(genNestedEnumDesc)).getFileList())
+                .addFileToGenerate("gen_nested_enum.proto")
+                .build());
+        assertFalse(respGnEnum.hasError(), "gen_nested_enum codegen error: " + respGnEnum.getError());
+        Path gnEnumDir = tmp.resolve("gn-enum-gen");
+        Files.createDirectories(gnEnumDir);
+        for (CodeGeneratorResponse.File f : respGnEnum.getFileList()) {
+            Files.writeString(gnEnumDir.resolve(f.getName()), f.getContent(), StandardCharsets.UTF_8);
+        }
+
+        // Issue #16-2: Same schema, same namespace, different class_suffix & class_prefix coexisting in ONE TU
+        Path variantsProto = batchProtoDir.resolve("suffix_variants.proto");
+        Files.writeString(variantsProto, """
+                syntax = "proto3";
+                package demo;
+                message VariantOuter {
+                  enum Kind {
+                    KIND_ZERO = 0;
+                    KIND_OK = 1;
+                  }
+                  message A {
+                    int32 value = 1;
+                    Kind kind = 2;
+                  }
+                  A child = 1;
+                }
+                """, StandardCharsets.UTF_8);
+        Path variantsDesc = tmp.resolve("suffix_variants.pb");
+        runCmd(protocForDesc.toString(),
+                "--proto_path=" + batchProtoDir,
+                "--include_imports",
+                "--descriptor_set_out=" + variantsDesc,
+                variantsProto.toString());
+        FileDescriptorSet fdsVar = FileDescriptorSet.parseFrom(Files.readAllBytes(variantsDesc));
+
+        for (String[] cfg : new String[][] {
+                {"one", "target=cpp20,class_suffix=One"},
+                {"two", "target=cpp20,class_suffix=Two"},
+                {"prea", "target=cpp20,class_prefix=PreA"},
+                {"preb", "target=cpp20,class_prefix=PreB"}
+        }) {
+            CodeGeneratorResponse rv = ProtocGenLazyProtoMain.generate(CodeGeneratorRequest.newBuilder()
+                    .setParameter(cfg[1])
+                    .addAllProtoFile(fdsVar.getFileList())
+                    .addFileToGenerate("suffix_variants.proto")
+                    .build());
+            assertFalse(rv.hasError(), "Variant " + cfg[0] + " codegen error: " + rv.getError());
+            Path sub = batchGenDir.resolve(cfg[0]);
+            Files.createDirectories(sub);
+            for (CodeGeneratorResponse.File f : rv.getFileList()) {
+                Files.writeString(sub.resolve(f.getName()), f.getContent(), StandardCharsets.UTF_8);
+            }
+        }
+
+        // Compile & run Issue #16-1 (message gen_nested) + Issue #16-2 (4 prefix/suffix variants in ONE TU)
+        Path issue16Main = tmp.resolve("issue16_test.cpp");
+        Files.writeString(issue16Main, """
+                #include <type_traits>
+                #include "gen_nested_msg.lazy.hpp"
+                #include "one/suffix_variants.lazy.hpp"
+                #include "two/suffix_variants.lazy.hpp"
+                #include "prea/suffix_variants.lazy.hpp"
+                #include "preb/suffix_variants.lazy.hpp"
+
+                static_assert(!std::is_same_v<demo::VariantOuterOne::A, demo::VariantOuterTwo::A>);
+                static_assert(!std::is_same_v<demo::VariantOuterOne::Kind, demo::VariantOuterTwo::Kind>);
+                static_assert(!std::is_same_v<demo::PreAVariantOuter::A, demo::PreBVariantOuter::A>);
+                static_assert(!std::is_same_v<demo::PreAVariantOuter::Kind, demo::PreBVariantOuter::Kind>);
+
+                int main() {
+                    lazyproto::gen_nested gn;
+                    gn.init_scratch().set_id(7);
+                    std::string gnw = gn.to_string();
+                    lazyproto::gen_nested gn2;
+                    gn2.wrap(gnw);
+                    if (gn2.id() != 7) return 1;
+
+                    lazyproto::GnOuter go;
+                    go.init_scratch();
+                    go.child().set_value(9);
+                    std::string gow = go.to_string();
+                    lazyproto::GnOuter go2;
+                    go2.wrap(gow);
+                    if (go2.child().value() != 9) return 2;
+
+                    demo::VariantOuterOne one;
+                    demo::VariantOuterTwo two;
+                    demo::PreAVariantOuter pa;
+                    demo::PreBVariantOuter pb;
+                    one.init_scratch();
+                    two.init_scratch();
+                    pa.init_scratch();
+                    pb.init_scratch();
+                    one.child().set_value(1).set_kind(demo::VariantOuterOne::Kind::KIND_OK);
+                    two.child().set_value(2).set_kind(demo::VariantOuterTwo::Kind::KIND_OK);
+                    pa.child().set_value(3).set_kind(demo::PreAVariantOuter::Kind::KIND_OK);
+                    pb.child().set_value(4).set_kind(demo::PreBVariantOuter::Kind::KIND_OK);
+
+                    std::string w1 = one.to_string(), w2 = two.to_string(), w3 = pa.to_string(), w4 = pb.to_string();
+                    demo::VariantOuterOne c1; c1.wrap(w1);
+                    demo::VariantOuterTwo c2; c2.wrap(w2);
+                    demo::PreAVariantOuter c3; c3.wrap(w3);
+                    demo::PreBVariantOuter c4; c4.wrap(w4);
+                    if (c1.child().value() != 1 || c2.child().value() != 2 || c3.child().value() != 3 || c4.child().value() != 4) return 3;
+                    return 0;
+                }
+                """, StandardCharsets.UTF_8);
+        Path issue16Bin = tmp.resolve("issue16_bin");
+        runCmd("g++", "-O2", "-std=c++20", "-Wall", "-Wextra", "-Werror",
+                "-I" + cppIncludeDir, "-I" + batchGenDir,
+                issue16Main.toString(), "-o", issue16Bin.toString());
+        runCmd(issue16Bin.toString());
+
+        // Separate TU for Issue #16-1 top-level enum named `gen_nested`
+        Path gnEnumMain = tmp.resolve("gn_enum_test.cpp");
+        Files.writeString(gnEnumMain, """
+                #include "gen_nested_enum.lazy.hpp"
+                int main() {
+                    lazyproto::GnEnumOuter o;
+                    o.init_scratch();
+                    o.child().set_e(lazyproto::gen_nested::GN_ONE);
+                    std::string w = o.to_string();
+                    lazyproto::GnEnumOuter o2;
+                    o2.wrap(w);
+                    return o2.child().e() == lazyproto::gen_nested::GN_ONE ? 0 : 1;
+                }
+                """, StandardCharsets.UTF_8);
+        Path gnEnumBin = tmp.resolve("gn_enum_bin");
+        runCmd("g++", "-O2", "-std=c++20", "-Wall", "-Wextra", "-Werror",
+                "-I" + cppIncludeDir, "-I" + gnEnumDir,
+                gnEnumMain.toString(), "-o", gnEnumBin.toString());
+        runCmd(gnEnumBin.toString());
     }
 
     private static String buildCppTestHarness() {
