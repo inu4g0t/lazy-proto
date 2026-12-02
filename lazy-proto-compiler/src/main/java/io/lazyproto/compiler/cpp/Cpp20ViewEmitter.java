@@ -75,40 +75,61 @@ public final class Cpp20ViewEmitter {
         }
         for (MessageModel m : schema.messagesByFullName().values()) {
             if (!nestedMsgs.contains(m.fullProtoName())) {
-                String nsPrefix = cppNamespacePrefix(m.cppQualifiedName());
+                String userNs = extractUserCppNamespace(m.cppQualifiedName());
+                String nestedNsPrefix = "::" + nestedCppNamespace(userNs) + "::";
                 flatMsgSimple.put(m.fullProtoName(), m.cppSimpleName());
                 flatMsgQualified.put(m.fullProtoName(), m.cppQualifiedName());
-                indexNestedFlatNamesRecursive(m, escapeFlatSegment(m.cppSimpleName()), nsPrefix);
+                indexNestedFlatNamesRecursive(m, nestedNsPrefix);
             }
         }
     }
 
-    private void indexNestedFlatNamesRecursive(MessageModel parent, String escapedParentPath, String nsPrefix) {
+    private void indexNestedFlatNamesRecursive(MessageModel parent, String nestedNsPrefix) {
         for (EnumModel ne : parent.nestedEnums()) {
-            String flat = escapedParentPath + "__lp_" + escapeFlatSegment(ne.cppSimpleName());
+            String flat = encodeNestedFlatName(ne.fullProtoName());
             flatEnumSimple.put(ne.fullProtoName(), flat);
-            flatEnumQualified.put(ne.fullProtoName(), nsPrefix + flat);
+            flatEnumQualified.put(ne.fullProtoName(), nestedNsPrefix + flat);
         }
         for (MessageModel nm : parent.nestedMessages()) {
-            String flat = escapedParentPath + "__lp_" + escapeFlatSegment(nm.cppSimpleName());
+            String flat = encodeNestedFlatName(nm.fullProtoName());
             flatMsgSimple.put(nm.fullProtoName(), flat);
-            flatMsgQualified.put(nm.fullProtoName(), nsPrefix + flat);
-            indexNestedFlatNamesRecursive(nm, flat, nsPrefix);
+            flatMsgQualified.put(nm.fullProtoName(), nestedNsPrefix + flat);
+            indexNestedFlatNamesRecursive(nm, nestedNsPrefix);
         }
     }
 
-    private static String cppNamespacePrefix(String qualifiedName) {
-        int sep = qualifiedName.lastIndexOf("::");
-        return sep >= 0 ? qualifiedName.substring(0, sep + 2) : "";
+    private static String extractUserCppNamespace(String qualifiedName) {
+        String s = qualifiedName.startsWith("::") ? qualifiedName.substring(2) : qualifiedName;
+        int sep = s.lastIndexOf("::");
+        return sep >= 0 ? s.substring(0, sep) : "";
     }
 
     /**
-     * Batch-independent bijective escaping for flattened nested C++ type segments:
-     * replaces every {@code "__lp"} with {@code "__lpx"} so the segment delimiter {@code "__lp_"}
-     * can never occur inside any segment, ensuring deterministic names across generation batches.
+     * Dedicated isolated namespace for all flattened nested types so top-level types
+     * (in {@code ::<userNs>}) and flattened nested types (in {@code ::lazyproto::gen_nested::...})
+     * occupy strictly disjoint C++ namespaces and can never collide.
      */
-    private static String escapeFlatSegment(String segment) {
-        return segment.replace("__lp", "__lpx");
+    private static String nestedCppNamespace(String userNs) {
+        if (userNs == null || userNs.isEmpty()) {
+            return "lazyproto::gen_nested::global";
+        }
+        return "lazyproto::gen_nested::ns::" + userNs;
+    }
+
+    /**
+     * Batch-independent bijective encoding of a nested type's full proto path:
+     * escapes every {@code "__lp"} in each dot-separated segment to {@code "__lpx"}
+     * and joins segments with {@code "__lp_"}.
+     */
+    private static String encodeNestedFlatName(String fullProtoName) {
+        String trimmed = fullProtoName.startsWith(".") ? fullProtoName.substring(1) : fullProtoName;
+        String[] parts = trimmed.split("\\.");
+        StringBuilder sb = new StringBuilder(trimmed.length() + parts.length * 5);
+        for (int i = 0; i < parts.length; i++) {
+            if (i > 0) sb.append("__lp_");
+            sb.append(parts[i].replace("__lp", "__lpx"));
+        }
+        return sb.toString();
     }
 
     private String flatSimple(MessageModel mm) {
@@ -148,36 +169,88 @@ public final class Cpp20ViewEmitter {
 
         String ns = file.resolvedCppNamespace();
         boolean hasNs = ns != null && !ns.isEmpty();
+        boolean hasNested = hasAnyNestedTypes(file);
+        String nestedNs = nestedCppNamespace(ns);
+
+        // Phase 1a: Flattened nested enums & forward declarations of nested messages (in isolated gen_nested namespace)
+        if (hasNested) {
+            w.line("namespace " + nestedNs + " {");
+            w.blankLine();
+            for (MessageModel mm : file.topLevelMessages()) {
+                emitNestedEnumsFlatRecursive(w, mm);
+            }
+            for (MessageModel mm : file.topLevelMessages()) {
+                emitNestedForwardDeclsFlatRecursive(w, mm);
+            }
+            w.blankLine();
+            w.line("} // namespace " + nestedNs);
+            w.blankLine();
+        }
+
+        // Phase 1b: Top-level enums & forward declarations of top-level messages (in user namespace)
         if (hasNs) {
             w.line("namespace " + ns + " {");
             w.blankLine();
         }
-
-        // Phase 1: All enums (top-level + flattened nested) & forward declarations of all messages (top-level + flattened nested)
         for (EnumModel em : file.topLevelEnums()) {
             emitEnum(w, em);
             w.blankLine();
         }
         for (MessageModel mm : file.topLevelMessages()) {
-            emitNestedEnumsFlatRecursive(w, mm);
-        }
-        for (MessageModel mm : file.topLevelMessages()) {
-            emitForwardDeclsFlatRecursive(w, mm);
+            w.line("class " + flatSimple(mm) + ";");
         }
         if (!file.topLevelMessages().isEmpty()) {
             w.blankLine();
         }
-
-        // Phase 2: Flat class declarations (all top-level + nested messages; enclosing classes expose `using Nested = ...;`)
-        for (MessageModel mm : file.topLevelMessages()) {
-            emitMessageClassDeclFlatRecursive(w, mm);
+        if (hasNs) {
+            w.line("} // namespace " + ns);
+            w.blankLine();
         }
 
-        // Phase 3: Out-of-line inline definitions (all types complete -> cycles/forward refs 100% safe)
-        for (MessageModel mm : file.topLevelMessages()) {
-            emitMessageOutOfLineDefsRecursive(w, mm, flatSimple(mm));
+        // Phase 2a: Flattened nested message class declarations
+        if (hasNested) {
+            w.line("namespace " + nestedNs + " {");
+            w.blankLine();
+            for (MessageModel mm : file.topLevelMessages()) {
+                emitNestedClassDeclsFlatRecursive(w, mm);
+            }
+            w.line("} // namespace " + nestedNs);
+            w.blankLine();
         }
 
+        // Phase 2b: Top-level message class declarations (exposing `using Nested = ::lazyproto::gen_nested::...;`)
+        if (hasNs) {
+            w.line("namespace " + ns + " {");
+            w.blankLine();
+        }
+        for (MessageModel mm : file.topLevelMessages()) {
+            emitMessageClassDecl(w, mm);
+            w.blankLine();
+        }
+        if (hasNs) {
+            w.line("} // namespace " + ns);
+            w.blankLine();
+        }
+
+        // Phase 3a: Out-of-line inline definitions for nested messages (all types complete)
+        if (hasNested) {
+            w.line("namespace " + nestedNs + " {");
+            w.blankLine();
+            for (MessageModel mm : file.topLevelMessages()) {
+                emitNestedOutOfLineDefsRecursive(w, mm);
+            }
+            w.line("} // namespace " + nestedNs);
+            w.blankLine();
+        }
+
+        // Phase 3b: Out-of-line inline definitions for top-level messages
+        if (hasNs) {
+            w.line("namespace " + ns + " {");
+            w.blankLine();
+        }
+        for (MessageModel mm : file.topLevelMessages()) {
+            emitMessageOutOfLineDefs(w, mm, flatSimple(mm));
+        }
         if (hasNs) {
             w.line("} // namespace " + ns);
         }
@@ -186,6 +259,15 @@ public final class Cpp20ViewEmitter {
                 .setName(headerPathForProto(file.protoFileName()))
                 .setContent(w.toString())
                 .build();
+    }
+
+    private static boolean hasAnyNestedTypes(FileModel file) {
+        for (MessageModel mm : file.topLevelMessages()) {
+            if (!mm.nestedEnums().isEmpty() || !mm.nestedMessages().isEmpty()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // =========================================================================
@@ -202,18 +284,25 @@ public final class Cpp20ViewEmitter {
         }
     }
 
-    private void emitForwardDeclsFlatRecursive(CodeWriter w, MessageModel mm) {
-        w.line("class " + flatSimple(mm) + ";");
+    private void emitNestedForwardDeclsFlatRecursive(CodeWriter w, MessageModel mm) {
         for (MessageModel nm : mm.nestedMessages()) {
-            emitForwardDeclsFlatRecursive(w, nm);
+            w.line("class " + flatSimple(nm) + ";");
+            emitNestedForwardDeclsFlatRecursive(w, nm);
         }
     }
 
-    private void emitMessageClassDeclFlatRecursive(CodeWriter w, MessageModel mm) {
-        emitMessageClassDecl(w, mm);
-        w.blankLine();
+    private void emitNestedClassDeclsFlatRecursive(CodeWriter w, MessageModel mm) {
         for (MessageModel nm : mm.nestedMessages()) {
-            emitMessageClassDeclFlatRecursive(w, nm);
+            emitMessageClassDecl(w, nm);
+            w.blankLine();
+            emitNestedClassDeclsFlatRecursive(w, nm);
+        }
+    }
+
+    private void emitNestedOutOfLineDefsRecursive(CodeWriter w, MessageModel mm) {
+        for (MessageModel nm : mm.nestedMessages()) {
+            emitNestedOutOfLineDefsRecursive(w, nm);
+            emitMessageOutOfLineDefs(w, nm, flatSimple(nm));
         }
     }
 
@@ -536,13 +625,6 @@ public final class Cpp20ViewEmitter {
     // =========================================================================
     // Phase 3: Out-of-Line Inline Definitions
     // =========================================================================
-
-    private void emitMessageOutOfLineDefsRecursive(CodeWriter w, MessageModel mm, String scope) {
-        for (MessageModel nm : mm.nestedMessages()) {
-            emitMessageOutOfLineDefsRecursive(w, nm, flatSimple(nm));
-        }
-        emitMessageOutOfLineDefs(w, mm, scope);
-    }
 
     private void emitMessageOutOfLineDefs(CodeWriter w, MessageModel mm, String scope) {
         int numFields = mm.fields().size();

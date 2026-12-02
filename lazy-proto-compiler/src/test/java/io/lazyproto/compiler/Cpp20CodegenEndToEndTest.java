@@ -474,15 +474,33 @@ public class Cpp20CodegenEndToEndTest {
         assertTrue(ubRes.output().contains("runtime error") || ubRes.output().contains("signed integer overflow"),
                 "Expected UBSan diagnostic in output: " + ubRes.output());
 
-        // Issue #14-2: Cross-batch C++ type naming stability (batch 1: a.proto + b.proto; batch 2: consumer.proto importing b.proto)
+        // Issue #14-2 & #15: Cross-batch C++ type naming stability (top-level + nested) AND top-level vs nested collision
         Path batchProtoDir = tmp.resolve("batch-protos");
         Files.createDirectories(batchProtoDir);
         Path aProto = batchProtoDir.resolve("a.proto");
         Path bProto = batchProtoDir.resolve("b.proto");
         Path consumerProto = batchProtoDir.resolve("consumer.proto");
-        Files.writeString(aProto, "syntax = \"proto3\";\npackage a;\nmessage X { int32 n = 1; }\n", StandardCharsets.UTF_8);
-        Files.writeString(bProto, "syntax = \"proto3\";\npackage b;\nmessage X { int32 n = 1; }\n", StandardCharsets.UTF_8);
-        Files.writeString(consumerProto, "syntax = \"proto3\";\npackage c;\nimport \"b.proto\";\nmessage Consumer { b.X x = 1; }\n", StandardCharsets.UTF_8);
+        Files.writeString(aProto, """
+                syntax = "proto3";
+                package a;
+                message X { int32 n = 1; }
+                message Outer { message Inner { int32 v = 1; } }
+                """, StandardCharsets.UTF_8);
+        Files.writeString(bProto, """
+                syntax = "proto3";
+                package b;
+                message X { int32 n = 1; }
+                message Outer { message Inner { int32 v = 1; } }
+                """, StandardCharsets.UTF_8);
+        Files.writeString(consumerProto, """
+                syntax = "proto3";
+                package c;
+                import "b.proto";
+                message Consumer {
+                  b.X x = 1;
+                  b.Outer.Inner inner = 2;
+                }
+                """, StandardCharsets.UTF_8);
 
         Path batch1Desc = tmp.resolve("batch1.pb");
         runCmd(protocForDesc.toString(),
@@ -523,18 +541,117 @@ public class Cpp20CodegenEndToEndTest {
             Files.writeString(batchGenDir.resolve(f.getName()), f.getContent(), StandardCharsets.UTF_8);
         }
 
+        // Issue #15: Top-level vs nested collision (exact repro with class_suffix=View + empty-package/empty-suffix case)
+        Path topNestedProto = batchProtoDir.resolve("top_nested.proto");
+        Files.writeString(topNestedProto, """
+                syntax = "proto3";
+                package issue15.topnested;
+                message Outer {
+                  message AView { int32 a = 1; }
+                  AView av = 1;
+                }
+                message OuterView__lp_A { int32 b = 1; }
+                """, StandardCharsets.UTF_8);
+        Path topNestedDesc = tmp.resolve("top_nested.pb");
+        runCmd(protocForDesc.toString(),
+                "--proto_path=" + batchProtoDir,
+                "--include_imports",
+                "--descriptor_set_out=" + topNestedDesc,
+                topNestedProto.toString());
+        CodeGeneratorResponse respTopNested = ProtocGenLazyProtoMain.generate(CodeGeneratorRequest.newBuilder()
+                .setParameter("target=cpp20,cpp_namespace_suffix=lazy,class_suffix=View")
+                .addAllProtoFile(FileDescriptorSet.parseFrom(Files.readAllBytes(topNestedDesc)).getFileList())
+                .addFileToGenerate("top_nested.proto")
+                .build());
+        assertFalse(respTopNested.hasError(), "top_nested codegen error: " + respTopNested.getError());
+        for (CodeGeneratorResponse.File f : respTopNested.getFileList()) {
+            Files.writeString(batchGenDir.resolve(f.getName()), f.getContent(), StandardCharsets.UTF_8);
+        }
+
+        Path globalNoSuffixProto = batchProtoDir.resolve("global_nosuffix.proto");
+        Files.writeString(globalNoSuffixProto, """
+                syntax = "proto3";
+                message GlobalOuter {
+                  message A { int32 a = 1; }
+                  A sub = 1;
+                }
+                message GlobalOuter__lp_A { int32 b = 1; }
+                """, StandardCharsets.UTF_8);
+        Path globalNoSuffixDesc = tmp.resolve("global_nosuffix.pb");
+        runCmd(protocForDesc.toString(),
+                "--proto_path=" + batchProtoDir,
+                "--include_imports",
+                "--descriptor_set_out=" + globalNoSuffixDesc,
+                globalNoSuffixProto.toString());
+        CodeGeneratorResponse respGlobal = ProtocGenLazyProtoMain.generate(CodeGeneratorRequest.newBuilder()
+                .setParameter("target=cpp20")
+                .addAllProtoFile(FileDescriptorSet.parseFrom(Files.readAllBytes(globalNoSuffixDesc)).getFileList())
+                .addFileToGenerate("global_nosuffix.proto")
+                .build());
+        assertFalse(respGlobal.hasError(), "global_nosuffix codegen error: " + respGlobal.getError());
+        for (CodeGeneratorResponse.File f : respGlobal.getFileList()) {
+            Files.writeString(batchGenDir.resolve(f.getName()), f.getContent(), StandardCharsets.UTF_8);
+        }
+
         Path consumerMain = tmp.resolve("consumer_test.cpp");
         Files.writeString(consumerMain, """
                 #include <iostream>
+                #include <type_traits>
                 #include "consumer.lazy.hpp"
+                #include "top_nested.lazy.hpp"
+                #include "global_nosuffix.lazy.hpp"
+
+                static_assert(!std::is_same_v<issue15::topnested::lazy::OuterView::AView,
+                                              issue15::topnested::lazy::OuterView__lp_AView>,
+                              "Top-level OuterView__lp_AView and nested OuterView::AView must be distinct");
+                static_assert(!std::is_same_v<lazyproto::GlobalOuter::A, lazyproto::GlobalOuter__lp_A>,
+                              "Default-ns top-level GlobalOuter__lp_A and nested GlobalOuter::A must be distinct");
+
                 int main() {
+                    // Cross-batch consumer (top-level + nested from b.proto)
                     demo::ConsumerView c;
                     c.init_scratch();
                     c.x().set_n(77);
+                    c.inner().set_v(88);
                     std::string wire = c.to_string();
                     demo::ConsumerView c2;
                     c2.wrap(wire);
-                    if (c2.x().n() != 77) return 1;
+                    if (c2.x().n() != 77 || c2.inner().v() != 88) return 1;
+
+                    // Issue #15 top-level vs nested (namespaced + class_suffix=View)
+                    issue15::topnested::lazy::OuterView o;
+                    o.init_scratch();
+                    o.av().set_a(123);
+                    std::string ow = o.to_string();
+                    issue15::topnested::lazy::OuterView o2;
+                    o2.wrap(ow);
+                    if (o2.av().a() != 123) return 2;
+
+                    issue15::topnested::lazy::OuterView__lp_AView top;
+                    top.init_scratch();
+                    top.set_b(456);
+                    std::string tw = top.to_string();
+                    issue15::topnested::lazy::OuterView__lp_AView top2;
+                    top2.wrap(tw);
+                    if (top2.b() != 456) return 3;
+
+                    // Default-ns (no package, no suffix) top-level vs nested
+                    lazyproto::GlobalOuter go;
+                    go.init_scratch();
+                    go.sub().set_a(11);
+                    std::string gow = go.to_string();
+                    lazyproto::GlobalOuter go2;
+                    go2.wrap(gow);
+                    if (go2.sub().a() != 11) return 4;
+
+                    lazyproto::GlobalOuter__lp_A gt;
+                    gt.init_scratch();
+                    gt.set_b(22);
+                    std::string gtw = gt.to_string();
+                    lazyproto::GlobalOuter__lp_A gt2;
+                    gt2.wrap(gtw);
+                    if (gt2.b() != 22) return 5;
+
                     return 0;
                 }
                 """, StandardCharsets.UTF_8);
